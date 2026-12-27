@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
 #[cfg(unix)]
 use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Presence {
@@ -176,7 +177,23 @@ impl Discord {
         let (tx, rx) = channel::<Cmd>();
         std::thread::spawn(move || {
             let mut ipc: Option<Ipc> = None;
-            for cmd in rx {
+            // discord ignores updates sent too often (about 5 in 20 seconds), which left an old
+            // song on show: wait for changes to settle and only ever send the newest
+            let gap = Duration::from_secs(4);
+            let mut last: Option<Instant> = None;
+            while let Ok(mut cmd) = rx.recv() {
+                if !matches!(cmd, Cmd::Quit) {
+                    let soonest = Instant::now() + Duration::from_millis(250);
+                    let due = last.map_or(soonest, |t| (t + gap).max(soonest));
+                    while let Ok(newer) = rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                        let quit = matches!(newer, Cmd::Quit);
+                        cmd = newer;
+                        if quit {
+                            break;
+                        }
+                    }
+                    last = Some(Instant::now());
+                }
                 match cmd {
                     Cmd::Set(p) => {
                         if p.app_id.trim().is_empty() {

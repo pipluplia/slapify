@@ -37,20 +37,16 @@ jobs:
           path: sloppify-${{ matrix.name }}.tar.gz
 
   windows:
-    # cross-compiled from Linux with mingw, like the exe that is in the repository
-    runs-on: ubuntu-22.04
+    # built on Windows itself with Microsoft's compiler; nothing extra to install
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: mingw and tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mingw-w64 autoconf automake libtool pkg-config build-essential
-      - run: rustup update stable && rustup target add x86_64-pc-windows-gnu
-      - run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - run: rustup update stable
+      - run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
         with:
           name: sloppify-windows
-          path: target/x86_64-pc-windows-gnu/release/sloppify.exe
+          path: target/release/sloppify.exe
 
   windows-setup:
     # the setup wizard (sloppify-setup.exe), compiled with Inno Setup
@@ -63,7 +59,11 @@ jobs:
           name: sloppify-windows
           path: windows
       - run: choco install innosetup -y --no-progress
-      - run: iscc windows\sloppify.iss
+      - name: Build the setup
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          iscc "/DAppVer=$v" windows\sloppify.iss
       - uses: actions/upload-artifact@v4
         with:
           name: sloppify-setup

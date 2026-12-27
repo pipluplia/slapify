@@ -1,8 +1,13 @@
 ; Inno Setup script for Sloppify: a normal Windows setup wizard. Put sloppify.exe next to this file, then compile it with
 ; Inno Setup (the release workflow does this and publishes sloppify-setup.exe). The wizard also installs ffmpeg and yt-dlp with winget.
+; the release workflow passes the version from Cargo.toml
+#ifndef AppVer
+  #define AppVer "1.0.1"
+#endif
+
 [Setup]
 AppName=Sloppify
-AppVersion=0.4.2
+AppVersion={#AppVer}
 DefaultDirName={autopf}\Sloppify
 DefaultGroupName=Sloppify
 OutputBaseFilename=sloppify-setup

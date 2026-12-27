@@ -19,8 +19,7 @@ What is different:
 - "update my app launcher entry" does nothing here: the taskbar already uses the window's name and icon.
 - The window title is the name you set in settings.
 
-This Windows build was cross-compiled on Linux and has not been run on a real Windows machine yet:
-if something does not work, please report what you see.
+If the app cannot start, it shows why in a box and saves it to `%APPDATA%\sloppify\crash.txt`.
 
 ## Installer (optional)
 
@@ -29,14 +28,7 @@ compile it: it installs the app, adds a start menu entry and makes double-clicki
 
 ## Building it yourself
 
-On Windows (MSYS2 is needed because the mp3 encoder (LAME) is built with `configure` / `make`):
+1. Install Rust (https://rustup.rs). Let it install the Visual Studio C++ build tools when it offers.
+2. In this folder run `cargo build --release`. The program is `target\release\sloppify.exe`.
 
-1. Install Rust (https://rustup.rs) and choose the `x86_64-pc-windows-gnu` toolchain:
-   `rustup default stable-x86_64-pc-windows-gnu`
-2. Install MSYS2 (https://www.msys2.org), open its **MINGW64** shell and run:
-   `pacman -S --needed mingw-w64-x86_64-toolchain make autoconf automake libtool`
-3. In that same MINGW64 shell: `cd` to this folder and run `cargo build --release`.
-   The program is `target/release/sloppify.exe`.
-
-Cross compiling from Linux also works (`gcc-mingw-w64-x86-64` + the `x86_64-pc-windows-gnu` Rust target):
-`cargo build --release --target x86_64-pc-windows-gnu`.
+`powershell -ExecutionPolicy Bypass -File install.ps1 -Build` does both and installs the result.

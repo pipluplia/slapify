@@ -1497,7 +1497,8 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let t = track.clone();
         let existing = self.matches.get(&t.path).cloned();
-        let existing_url = self.cover_urls.get(&t.path).cloned();
+        // only a real address counts: "none" (perhaps just a failed connection) is asked again
+        let existing_url = self.cover_urls.get(&t.path).filter(|u| u.starts_with("http")).cloned();
         let auto = self.settings.auto_match;
         // private songs are never sent to last.fm
         let now_playing = self.settings.scrobble && self.scrobbling() && !self.flags.private.contains(&track.path);

@@ -26,7 +26,7 @@ $ErrorActionPreference = "Stop"
 # MyCommand.Path is empty when the script is piped into iex
 $here = if ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 if (-not $Repo -and $env:SLOPPIFY_REPO) { $Repo = $env:SLOPPIFY_REPO }
-if (-not $Repo) { $Repo = "YOURNAME/sloppify" }
+if (-not $Repo) { $Repo = "zanyvinyl/sloppify" }
 
 function Step($t) { Write-Host "`n==> $t" -ForegroundColor Cyan }
 function Run([scriptblock]$b, [string]$what) {

@@ -1,0 +1,3 @@
+# Windows: build the C runtime into the program, so no redistributable has to be installed
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

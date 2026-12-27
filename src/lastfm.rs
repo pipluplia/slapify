@@ -209,19 +209,26 @@ pub fn download(url: &str) -> Option<Vec<u8>> {
     let _ = std::fs::create_dir_all(&dir);
     let file = dir.join(format!("{:x}", md5::compute(url.as_bytes())));
     if let Ok(b) = std::fs::read(&file) {
-        return Some(b);
+        if image::guess_format(&b).is_ok() {
+            return Some(b);
+        }
+        // an error page was saved instead of a picture: fetch it again
+        let _ = std::fs::remove_file(&file);
     }
-    let mut buf = Vec::new();
-    ureq::get(url)
-        .timeout(Duration::from_secs(20))
-        .call()
-        .ok()?
-        .into_reader()
-        .take(10 << 20)
-        .read_to_end(&mut buf)
-        .ok()?;
-    let _ = std::fs::write(&file, &buf);
-    Some(buf)
+    // one more try, since a single dropped connection would leave the song without a cover
+    for _ in 0..2 {
+        let mut buf = Vec::new();
+        let got = ureq::get(url)
+            .timeout(Duration::from_secs(20))
+            .call()
+            .ok()
+            .and_then(|r| r.into_reader().take(10 << 20).read_to_end(&mut buf).ok());
+        if got.is_some() && image::guess_format(&buf).is_ok() {
+            let _ = std::fs::write(&file, &buf);
+            return Some(buf);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Default, Debug)]

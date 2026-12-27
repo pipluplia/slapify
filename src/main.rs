@@ -29,8 +29,36 @@ mod zico;
 
 use eframe::egui;
 
+/// Writes why the app could not run to crash.txt and, on Windows (where there is no terminal), shows it in a box.
+fn report_failure(what: &str) {
+    let log = config::dir().join("crash.txt");
+    let text = format!("sloppify {} could not run:\n\n{what}", env!("CARGO_PKG_VERSION"));
+    let _ = std::fs::write(&log, &text);
+    eprintln!("{text}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, title: *const u16, flags: u32) -> i32;
+        }
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let body = wide(&format!("{text}\n\nThis was also saved to {}", log.display()));
+        let title = wide("sloppify");
+        // 0x10: the error icon
+        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), 0x10) };
+    }
+}
+
 fn main() -> eframe::Result<()> {
     sys::tune_memory();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        // only a crash of the main thread takes the app down
+        if std::thread::current().name() == Some("main") {
+            report_failure(&info.to_string());
+        }
+    }));
     // no window: just share the music folders (see README, "song server")
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|a| a == "--serve").unwrap_or(false) {
@@ -52,7 +80,7 @@ fn main() -> eframe::Result<()> {
             .with_icon(app::icon_data(&st.app_icon)),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "sloppify",
         options,
         Box::new(|cc| {
@@ -70,6 +98,10 @@ fn main() -> eframe::Result<()> {
             });
             Ok(Box::new(app::Shell(app)))
         }),
-    )
+    );
+    if let Err(e) = &result {
+        report_failure(&format!("{e}\n\nIf this mentions OpenGL or graphics, update the graphics driver."));
+    }
+    result
 }
 
