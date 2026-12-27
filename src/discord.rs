@@ -5,7 +5,6 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
-#[cfg(unix)]
 use std::time::Duration;
 use std::time::Instant;
 
