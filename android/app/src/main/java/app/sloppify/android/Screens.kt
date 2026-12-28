@@ -40,9 +40,10 @@ import java.io.File
 val corner get() = RoundedCornerShape(Library.colors.rounding.dp)
 
 @Composable
-fun Cover(t: Track, modifier: Modifier) {
-    var bitmap by remember(t.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(t.id) { bitmap = Library.cover(t) }
+fun Cover(t: Track, modifier: Modifier, side: Int = 192) {
+    // one that is still in memory is there at once, without a flash of the placeholder
+    var bitmap by remember(t.id, side) { mutableStateOf(Library.coverNow(t, side)) }
+    LaunchedEffect(t.id, side) { if (bitmap == null) bitmap = Library.cover(t, side) }
     Box(modifier.clip(corner).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
         val b = bitmap
         if (b != null) {
@@ -175,7 +176,9 @@ fun LibraryScreen() {
     val name = open
     if (name != null) {
         BackHandler { open = null }
-        val songs = if (view == 1) all.filter { it.album == name }.sortedBy { it.trackNo } else all.filter { it.artist == name }
+        val songs = remember(all, view, name) {
+            if (view == 1) all.filter { it.album == name }.sortedBy { it.trackNo } else all.filter { it.artist == name }
+        }
         SongList(songs) { Heading(name) { open = null } }
         return
     }
@@ -193,7 +196,9 @@ fun LibraryScreen() {
                 SongList(all)
             }
         } else {
-            val names = all.map { if (view == 1) it.album else it.artist }.filter { it.isNotEmpty() }.distinct().sortedBy { it.lowercase() }
+            val names = remember(all, view) {
+                all.map { if (view == 1) it.album else it.artist }.filter { it.isNotEmpty() }.distinct().sortedBy { it.lowercase() }
+            }
             LazyColumn(Modifier.fillMaxSize()) {
                 items(names, key = { it }) { n -> MenuItem(n) { open = n } }
             }
@@ -206,10 +211,13 @@ fun SearchScreen() {
     var query by remember { mutableStateOf("") }
     Column {
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(14.dp), placeholder = { Text("search all songs") }, singleLine = true)
-        val words = query.lowercase().split(' ').filter { it.isNotEmpty() }
-        val hits = if (words.isEmpty()) emptyList() else Library.all.filter { t ->
-            val hay = "${t.title} ${t.artist} ${t.album}".lowercase()
-            words.all { it in hay }
+        val all = Library.all
+        val hits = remember(query, all) {
+            val words = query.lowercase().split(' ').filter { it.isNotEmpty() }
+            if (words.isEmpty()) emptyList() else all.filter { t ->
+                val hay = "${t.title} ${t.artist} ${t.album}".lowercase()
+                words.all { it in hay }
+            }
         }
         LazyColumn(Modifier.fillMaxSize()) { items(hits) { SongRow(it, hits) } }
     }
@@ -307,7 +315,7 @@ fun SettingsScreen() {
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { Heading("settings") }
         item { Text("song server", style = MaterialTheme.typography.titleMedium) }
-        item { OutlinedTextField(Library.server, { Library.server = it }, Modifier.fillMaxWidth(), placeholder = { Text("address, like 192.168.1.20:7878") }, singleLine = true) }
+        item { OutlinedTextField(Library.server, { Library.server = it }, Modifier.fillMaxWidth(), placeholder = { Text("address, like 192.168.1.20:8765") }, singleLine = true) }
         item { OutlinedTextField(Library.password, { Library.password = it }, Modifier.fillMaxWidth(), placeholder = { Text("password") }, singleLine = true, visualTransformation = PasswordVisualTransformation()) }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

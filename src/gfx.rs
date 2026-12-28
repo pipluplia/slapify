@@ -1,32 +1,133 @@
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::{AnimationDecoder, DynamicImage};
 use std::io::{BufReader, Read};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 pub struct Anim {
     pub frames: Vec<TextureHandle>,
     pub delays: Vec<f32>,
     pub total: f32,
     pub size: [usize; 2],
+    /// when it was last drawn, so pictures nobody looks at any more can be let go
+    pub used: Cell<Instant>,
 }
 
 impl Anim {
-    pub fn at(&self, t: f64) -> &TextureHandle {
-        if self.frames.len() == 1 || self.total <= 0.0 {
-            return &self.frames[0];
+    /// `imgs` are the frames and how long each is shown. They are handed over one at a time, so only one of them
+    /// is in memory next to the finished textures. None when there is not a single frame.
+    fn new(ctx: &egui::Context, name: &str, imgs: impl Iterator<Item = (ColorImage, f32)>, nearest: bool) -> Option<Self> {
+        let opts = if nearest { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+        let (mut frames, mut delays, mut size) = (Vec::new(), Vec::new(), [0, 0]);
+        for (i, (img, delay)) in imgs.enumerate() {
+            if i == 0 {
+                size = img.size;
+            }
+            frames.push(ctx.load_texture(format!("{name}#{i}"), img, opts));
+            delays.push(delay);
+            if i % 8 == 7 {
+                // the pictures wait in memory until the next frame of the window sends them to the graphics card
+                ctx.request_repaint();
+            }
+        }
+        (!frames.is_empty()).then(|| Self::from_frames(frames, delays, size))
+    }
+
+    pub fn from_frames(frames: Vec<TextureHandle>, delays: Vec<f32>, size: [usize; 2]) -> Self {
+        let total = delays.iter().sum();
+        Self { frames, delays, total, size, used: Cell::new(Instant::now()) }
+    }
+
+    /// which frame is showing at `t`, and for how much longer
+    fn frame_at(&self, t: f64) -> (usize, f32) {
+        if self.delays.len() < 2 || self.total <= 0.0 {
+            return (0, f32::MAX);
         }
         let mut t = (t % self.total as f64) as f32;
         for (i, d) in self.delays.iter().enumerate() {
             if t < *d {
-                return &self.frames[i];
+                return (i, d - t);
             }
             t -= d;
         }
-        &self.frames[self.frames.len() - 1]
+        (self.delays.len() - 1, 0.0)
+    }
+
+    pub fn at(&self, t: f64) -> &TextureHandle {
+        &self.frames[self.frame_at(t).0]
+    }
+
+    /// How long the frame showing at `t` stays: drawing again before that would show the same picture.
+    pub fn next_change(&self, t: f64) -> Duration {
+        Duration::from_secs_f32(self.frame_at(t).1.clamp(0.005, 60.0))
     }
 
     pub fn animated(&self) -> bool {
         self.frames.len() > 1
+    }
+}
+
+/// The small pictures in the lists. The ones that were not drawn for the longest time make room for new ones.
+pub struct ArtCache {
+    map: HashMap<String, (TextureHandle, Cell<u64>)>,
+    /// counts every look at a picture, to know which ones were looked at last
+    clock: Cell<u64>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl ArtCache {
+    pub fn new(limit: usize) -> Self {
+        Self { map: HashMap::new(), clock: Cell::new(0), bytes: 0, limit }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&TextureHandle> {
+        let (tex, used) = self.map.get(key)?;
+        self.clock.set(self.clock.get() + 1);
+        used.set(self.clock.get());
+        Some(tex)
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.map.keys()
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        if let Some((tex, _)) = self.map.remove(key) {
+            self.bytes -= tex.byte_size();
+        }
+    }
+
+    /// Returns the pictures that had to go.
+    pub fn insert(&mut self, key: String, tex: TextureHandle) -> Vec<String> {
+        self.remove(&key);
+        self.bytes += tex.byte_size();
+        self.clock.set(self.clock.get() + 1);
+        self.map.insert(key.clone(), (tex, Cell::new(self.clock.get())));
+        if self.bytes <= self.limit {
+            return Vec::new();
+        }
+        // a good part at once, so this does not happen again with the very next picture
+        let mut old: Vec<(u64, String)> = self.map.iter().map(|(k, (_, used))| (used.get(), k.clone())).collect();
+        old.sort_unstable();
+        let mut gone = Vec::new();
+        for (_, k) in old {
+            if self.bytes <= self.limit / 4 * 3 {
+                break;
+            }
+            // (the profile picture is only asked for once)
+            if k != key && k != "avatar" {
+                self.remove(&k);
+                gone.push(k);
+            }
+        }
+        gone
     }
 }
 
@@ -121,7 +222,6 @@ pub fn glow_mask(path: &str, radius: f32) -> Option<(ColorImage, u32)> {
 }
 
 pub fn pixel_art(src: &image::RgbaImage, block: u32, colors: u32) -> image::RgbaImage {
-    use std::collections::HashMap;
     let block = block.max(1);
     let (ow, oh) = src.dimensions();
     let (w, h) = (ow.div_ceil(block), oh.div_ceil(block));
@@ -241,24 +341,21 @@ fn to_color_image(img: DynamicImage, fx: &Fx) -> ColorImage {
     let img = if fx.blur > 0.5 { img.blur(fx.blur) } else { img };
     let img = if fx.gray { img.grayscale() } else { img };
     let img = if fx.pix > 1 { DynamicImage::ImageRgba8(pixel_art(&img.to_rgba8(), fx.pix, fx.pal)) } else { img };
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
 }
 
-fn finish(ctx: &egui::Context, name: &str, imgs: Vec<(ColorImage, f32)>, nearest: bool) -> Option<Anim> {
-    if imgs.is_empty() {
-        return None;
-    }
-    let size = imgs[0].0.size;
-    let opts = if nearest { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
-    let mut frames = Vec::new();
-    let mut delays = Vec::new();
-    for (i, (img, d)) in imgs.into_iter().enumerate() {
-        frames.push(ctx.load_texture(format!("{name}#{i}"), img, opts));
-        delays.push(d);
-    }
-    let total = delays.iter().sum();
-    Some(Anim { frames, delays, total, size })
+/// The frames of a gif, scaled down, until they would take more than `budget` bytes.
+fn gif_frames<R: std::io::BufRead + std::io::Seek + 'static>(file: R, fx: Fx, mut budget: usize) -> Option<impl Iterator<Item = (ColorImage, f32)>> {
+    let dec = image::codecs::gif::GifDecoder::new(file).ok()?;
+    // a damaged frame ends the animation; the good ones before it are still shown
+    Some(dec.into_frames().map_while(Result::ok).take(400).map_while(move |f| {
+        let (n, d) = f.delay().numer_denom_ms();
+        let delay = (n as f32 / d.max(1) as f32 / 1000.0).max(0.02);
+        let img = to_color_image(DynamicImage::ImageRgba8(f.into_buffer()), &fx);
+        budget = budget.checked_sub(img.size[0] * img.size[1] * 4)?;
+        Some((img, delay))
+    }))
 }
 
 pub fn is_video(path: &str) -> bool {
@@ -271,22 +368,8 @@ pub fn load_anim(ctx: &egui::Context, name: &str, path: &str, fx: &Fx) -> Option
     // pixel art must never be smoothed when it is drawn, at any size or rotation
     let nearest = fx.pix > 1;
     if lower.ends_with(".gif") {
-        let dec = image::codecs::gif::GifDecoder::new(BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
-        let mut out = Vec::new();
-        let mut budget: usize = 160 * 1024 * 1024;
-        for f in dec.into_frames().take(400) {
-            let f = f.ok()?;
-            let (n, d) = f.delay().numer_denom_ms();
-            let delay = (n as f32 / d.max(1) as f32 / 1000.0).max(0.02);
-            let ci = to_color_image(DynamicImage::ImageRgba8(f.into_buffer()), fx);
-            let bytes = ci.size[0] * ci.size[1] * 4;
-            if bytes > budget {
-                break;
-            }
-            budget -= bytes;
-            out.push((ci, delay));
-        }
-        return finish(ctx, name, out, nearest);
+        let file = BufReader::new(std::fs::File::open(path).ok()?);
+        return Anim::new(ctx, name, gif_frames(file, *fx, 160 * 1024 * 1024)?, nearest);
     }
     if is_video(&lower) {
         let (w, h) = (320usize, 180usize);
@@ -298,19 +381,19 @@ pub fn load_anim(ctx: &egui::Context, name: &str, path: &str, fx: &Fx) -> Option
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let mut buf = Vec::new();
-        child.stdout.take()?.read_to_end(&mut buf).ok()?;
+        let mut out = child.stdout.take()?;
+        let frames = std::iter::from_fn(|| {
+            let mut buf = vec![0u8; w * h * 4];
+            out.read_exact(&mut buf).ok()?;
+            let img = image::RgbaImage::from_raw(w as u32, h as u32, buf)?;
+            Some((to_color_image(DynamicImage::ImageRgba8(img), fx), 0.1))
+        });
+        let anim = Anim::new(ctx, name, frames, nearest);
         let _ = child.wait();
-        let fsz = w * h * 4;
-        let mut out = Vec::new();
-        for chunk in buf.chunks_exact(fsz) {
-            let img = image::RgbaImage::from_raw(w as u32, h as u32, chunk.to_vec())?;
-            out.push((to_color_image(DynamicImage::ImageRgba8(img), fx), 0.1));
-        }
-        return finish(ctx, name, out, nearest);
+        return anim;
     }
     let img = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
-    finish(ctx, name, vec![(to_color_image(img, fx), 0.0)], nearest)
+    Anim::new(ctx, name, std::iter::once((to_color_image(img, fx), 0.0)), nearest)
 }
 
 pub fn dominant(img: &ColorImage) -> Option<[u8; 3]> {
@@ -358,6 +441,56 @@ pub fn vibrant(rgb: [u8; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gif(frames: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+        for i in 0..frames {
+            let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([(i * 40) as u8, 0, 0, 255]));
+            enc.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(100, 1))).unwrap();
+        }
+        drop(enc);
+        out
+    }
+
+    #[test]
+    fn a_damaged_gif_keeps_its_good_frames() {
+        let whole = gif(5);
+        let count = |b: &[u8], budget| gif_frames(std::io::Cursor::new(b.to_vec()), Fx::plain(64, 0.0), budget).map(|f| f.count());
+        assert_eq!(count(&whole, 1 << 20), Some(5));
+        assert_eq!(count(&whole, 8 * 8 * 4 * 3), Some(3), "stops at the memory limit");
+        let cut = count(&whole[..whole.len() * 3 / 4], 1 << 20).unwrap();
+        assert!((1..5).contains(&cut), "{cut} frames");
+        assert!(count(b"not a gif", 1 << 20).is_none());
+    }
+
+    #[test]
+    fn animations_know_when_the_picture_changes() {
+        let ctx = egui::Context::default();
+        let frames = (0..3).map(|_| (ColorImage::new([2, 2], egui::Color32::RED), 0.1));
+        let a = Anim::new(&ctx, "a", frames, false).unwrap();
+        assert_eq!((a.frame_at(0.05).0, a.frame_at(0.15).0, a.frame_at(0.35).0), (0, 1, 0));
+        let wait = a.next_change(0.15).as_secs_f32();
+        assert!((wait - 0.05).abs() < 0.001, "{wait}");
+        assert!(Anim::new(&ctx, "none", std::iter::empty(), false).is_none());
+    }
+
+    #[test]
+    fn list_pictures_make_room_for_new_ones() {
+        let ctx = egui::Context::default();
+        let tex = || ctx.load_texture("t", ColorImage::new([16, 16], egui::Color32::RED), TextureOptions::LINEAR);
+        let mut art = ArtCache::new(16 * 16 * 4 * 8);
+        for i in 0..8 {
+            assert!(art.insert(format!("{i}"), tex()).is_empty());
+        }
+        art.get("0");
+        let gone = art.insert("avatar".into(), tex());
+        art.insert("new".into(), tex());
+        assert!(!gone.is_empty() && !gone.contains(&"0".to_string()), "what was just looked at stays: {gone:?}");
+        assert!(art.contains_key("0") && art.contains_key("new") && art.contains_key("avatar"));
+        assert!(art.bytes <= art.limit);
+        assert_eq!(art.bytes, art.keys().count() * 16 * 16 * 4);
+    }
 
     #[test]
     fn pixel_art_never_blends_colours() {

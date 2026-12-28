@@ -60,8 +60,15 @@ final class Theme: ObservableObject {
         c.count >= 3 ? Color(red: Double(c[0]) / 255, green: Double(c[1]) / 255, blue: Double(c[2]) / 255) : .gray
     }
 
+    /// (every picture gets a file name of its own, so what is kept here never goes out of date)
+    private static let pictures = NSCache<NSString, UIImage>()
+
     static func image(_ file: String) -> UIImage? {
-        file.isEmpty ? nil : UIImage(contentsOfFile: assets.appendingPathComponent(file).path)
+        if file.isEmpty { return nil }
+        if let known = pictures.object(forKey: file as NSString) { return known }
+        guard let img = UIImage(contentsOfFile: assets.appendingPathComponent(file).path) else { return nil }
+        pictures.setObject(img, forKey: file as NSString)
+        return img
     }
 
     var accent: Color { Self.color(data.accent) }

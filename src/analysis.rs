@@ -1,6 +1,50 @@
+use std::cell::RefCell;
+
 pub const BANDS: usize = 64;
 
-fn fft(re: &mut [f32], im: &mut [f32]) {
+/// Everything about a spectrum that only depends on its size and the sample rate. This runs dozens of times a
+/// second, so it is worked out once.
+struct Plan {
+    n: usize,
+    rate: u32,
+    window: Vec<f32>,
+    /// (cos, sin) steps around half a circle
+    turn: Vec<(f32, f32)>,
+    /// the part of the spectrum that belongs to each band
+    bins: Vec<(usize, usize)>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+impl Plan {
+    fn new(n: usize, rate: u32) -> Self {
+        use std::f32::consts::PI;
+        let edges = band_edges(rate);
+        let bin = |f: f32| (f * n as f32 / rate as f32).max(1.0);
+        Self {
+            n,
+            rate,
+            window: (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (n - 1) as f32).cos()).collect(),
+            turn: (0..n / 2).map(|k| (-2.0 * PI * k as f32 / n as f32).sin_cos()).map(|(s, c)| (c, s)).collect(),
+            bins: (0..BANDS)
+                .map(|b| {
+                    let a = bin(edges[b]).floor() as usize;
+                    (a, (bin(edges[b + 1]).ceil() as usize).max(a + 1).min(n / 2))
+                })
+                .collect(),
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+        }
+    }
+}
+
+thread_local! {
+    static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    /// the middle of each band (Hz) for a sample rate
+    static CENTRES: RefCell<(u32, Vec<f32>)> = const { RefCell::new((0, Vec::new())) };
+}
+
+fn fft(re: &mut [f32], im: &mut [f32], turn: &[(f32, f32)]) {
     let n = re.len();
     let mut j = 0;
     for i in 1..n {
@@ -17,12 +61,11 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
     }
     let mut len = 2;
     while len <= n {
-        let ang = -2.0 * std::f32::consts::PI / len as f32;
-        let (wr, wi) = (ang.cos(), ang.sin());
+        let step = n / len;
         let mut i = 0;
         while i < n {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
             for k in 0..len / 2 {
+                let (cr, ci) = turn[k * step];
                 let (a, b) = (i + k, i + k + len / 2);
                 let tr = re[b] * cr - im[b] * ci;
                 let ti = re[b] * ci + im[b] * cr;
@@ -30,9 +73,6 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
                 im[b] = im[a] - ti;
                 re[a] += tr;
                 im[a] += ti;
-                let ncr = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = ncr;
             }
             i += len;
         }
@@ -49,42 +89,43 @@ pub fn band_edges(rate: u32) -> Vec<f32> {
 pub fn spectrum(samples: &[f32], rate: u32) -> Vec<f32> {
     let n = samples.len().next_power_of_two() / if samples.len().is_power_of_two() { 1 } else { 2 };
     let n = n.max(64);
-    let mut re: Vec<f32> = (0..n)
-        .map(|i| {
-            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos();
-            samples.get(samples.len().saturating_sub(n) + i).copied().unwrap_or(0.0) * w
-        })
-        .collect();
-    let mut im = vec![0.0f32; n];
-    fft(&mut re, &mut im);
-    let edges = band_edges(rate);
-    let bin = |f: f32| (f * n as f32 / rate as f32).max(1.0);
-    (0..BANDS)
-        .map(|b| {
-            let a = bin(edges[b]).floor() as usize;
-            let z = (bin(edges[b + 1]).ceil() as usize).max(a + 1).min(n / 2);
-            let mut m = 0.0f32;
-            for k in a..z {
-                m = m.max((re[k] * re[k] + im[k] * im[k]).sqrt());
-            }
-            let mag = m / (n as f32 / 4.0);
-            (mag * 6.0).sqrt().min(1.0)
-        })
-        .collect()
+    PLAN.with_borrow_mut(|plan| {
+        if !plan.as_ref().is_some_and(|p| p.n == n && p.rate == rate) {
+            *plan = Some(Plan::new(n, rate));
+        }
+        let Some(Plan { window, turn, bins, re, im, .. }) = plan.as_mut() else { return vec![0.0; BANDS] };
+        let first = samples.len().saturating_sub(n);
+        for (i, (r, w)) in re.iter_mut().zip(window.iter()).enumerate() {
+            *r = samples.get(first + i).copied().unwrap_or(0.0) * w;
+        }
+        im.fill(0.0);
+        fft(re, im, turn);
+        bins.iter()
+            .map(|&(a, z)| {
+                let m = (a..z).fold(0.0f32, |m, k| m.max(re[k] * re[k] + im[k] * im[k])).sqrt();
+                let mag = m / (n as f32 / 4.0);
+                (mag * 6.0).sqrt().min(1.0)
+            })
+            .collect()
+    })
 }
 
 /// Average strength of the spectrum between two frequencies (Hz).
 pub fn band_energy(bands: &[f32], rate: u32, lo: f32, hi: f32) -> f32 {
-    let edges = band_edges(rate);
-    let (mut sum, mut n) = (0.0, 0);
-    for (b, v) in bands.iter().enumerate().take(BANDS) {
-        let centre = (edges[b] * edges[b + 1]).sqrt();
-        if centre >= lo && centre <= hi {
-            sum += *v;
-            n += 1;
+    CENTRES.with_borrow_mut(|(for_rate, centres)| {
+        if *for_rate != rate {
+            *centres = band_edges(rate).windows(2).map(|e| (e[0] * e[1]).sqrt()).collect();
+            *for_rate = rate;
         }
-    }
-    if n == 0 { 0.0 } else { sum / n as f32 }
+        let (mut sum, mut n) = (0.0, 0);
+        for (v, centre) in bands.iter().zip(centres.iter()) {
+            if (lo..=hi).contains(centre) {
+                sum += *v;
+                n += 1;
+            }
+        }
+        if n == 0 { 0.0 } else { sum / n as f32 }
+    })
 }
 
 /// Parts of the sound a sprite can dance to: (low Hz, high Hz).

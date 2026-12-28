@@ -9,7 +9,7 @@ pub const ICON_NAMES: [&str; 21] = [
 ];
 
 /// The built-in icon packs: (saved name, shown name).
-pub const ICON_PACKS: [(&str, &str); 4] = [("", "default"), ("thin", "thin"), ("bold", "bold"), ("outline", "outline")];
+pub const ICON_PACKS: [(&str, &str); 5] = [("", "default"), ("thin", "thin"), ("bold", "bold"), ("outline", "outline"), ("classic", "classic")];
 
 static PACK: AtomicU8 = AtomicU8::new(0);
 
@@ -18,30 +18,63 @@ pub fn set_icon_pack(name: &str) {
     PACK.store(ICON_PACKS.iter().position(|p| p.0 == name).unwrap_or(0) as u8, Relaxed);
 }
 
+/// Draws a built-in icon in the chosen pack. `r` is half its height.
 pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
-    let pack = ICON_PACKS[PACK.load(Relaxed) as usize % ICON_PACKS.len()].0;
-    let weight = match pack {
-        "thin" | "outline" => 0.6,
-        "bold" => 1.7,
-        _ => 1.0,
+    paint_in(p, ICON_PACKS[PACK.load(Relaxed) as usize % ICON_PACKS.len()].0, name, c, r, col);
+}
+
+/// The same in the given pack.
+pub fn paint_in(p: &Painter, pack: &str, name: &str, c: Pos2, r: f32, col: Color32) {
+    let (weight, fill) = match pack {
+        "classic" if ICON_NAMES.contains(&name) => return paint_classic(p, name, c, r, col),
+        "thin" => (0.62, true),
+        "bold" => (1.45, true),
+        "outline" => (0.85, false),
+        _ => (1.0, true),
     };
-    let outline = pack == "outline";
-    let st = Stroke::new((r * 0.16).max(1.4) * weight, col);
+    paint_shape(p, name, c, r, col, weight, fill);
+}
+
+/// Draws an icon of the editor, which looks the same with every pack.
+pub fn paint_plain(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
+    paint_shape(p, name, c, r, col, 0.9, true);
+}
+
+fn paint_shape(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32, weight: f32, fill: bool) {
+    // the shapes use 20 of the 24 units, with a line 2 wide
+    let k = r / 10.0;
+    let width = (1.9 * k * weight).max(1.0);
+    super::iconshape::with(name, |parts| {
+        for part in parts {
+            let pts: Vec<Pos2> = part.points.iter().map(|&[x, y]| pos2(c.x + (x - 12.0) * k, c.y + (y - 12.0) * k)).collect();
+            if fill && !part.inside.is_empty() {
+                let mut mesh = egui::Mesh::default();
+                pts.iter().for_each(|&q| mesh.colored_vertex(q, col));
+                mesh.indices.extend_from_slice(&part.inside);
+                p.add(Shape::mesh(mesh));
+            }
+            // round ends and corners
+            for &i in &part.round {
+                p.circle_filled(pts[i], width / 2.0, col);
+            }
+            if pts.len() > 1 {
+                let st = Stroke::new(width, col);
+                p.add(if part.closed { Shape::closed_line(pts, st) } else { Shape::line(pts, st) });
+            }
+        }
+    });
+}
+
+/// The look before the Lucide icons.
+fn paint_classic(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
+    let weight = 1.0;
+    let st = Stroke::new((r * 0.16).max(1.4), col);
     let pt = |x: f32, y: f32| pos2(c.x + x * r, c.y + y * r);
     let tri = |a: Pos2, b: Pos2, d: Pos2| {
-        if outline {
-            p.add(Shape::closed_line(vec![a, b, d], st));
-        } else {
-            p.add(Shape::convex_polygon(vec![a, b, d], col, Stroke::NONE));
-        }
+        p.add(Shape::convex_polygon(vec![a, b, d], col, Stroke::NONE));
     };
-    // a solid bar, or only its edge in the outline pack
     let bar = |area: Rect, rounding: f32| {
-        if outline {
-            p.rect_stroke(area, rounding, st);
-        } else {
-            p.rect_filled(area, rounding, col);
-        }
+        p.rect_filled(area, rounding, col);
     };
     let line = |pts: Vec<Pos2>| {
         p.add(Shape::line(pts, st));
@@ -230,15 +263,13 @@ impl App {
                 let pi = self.ui.play_image.clone();
                 if let Some(a) = self.anim_fx(&pi, crate::gfx::Fx::plain(512, 0.0)) {
                     let tex = a.at(t).id();
-                    let animated = a.animated();
+
                     let uv = super::skin::cover_uv(r, a.size[0] as f32, a.size[1] as f32);
                     let mut shape = egui::epaint::RectShape::filled(r, rounding, if resp.hovered() { Color32::WHITE } else { Color32::from_gray(235) });
                     shape.fill_texture_id = tex;
                     shape.uv = uv;
                     ui.painter().add(egui::Shape::Rect(shape));
-                    if animated {
-                        ui.ctx().request_repaint();
-                    }
+
                     drawn = true;
                 }
             }
@@ -266,9 +297,7 @@ impl App {
                 let side = glyph * 2.0;
                 let fit = (side / w.max(h) as f32).min(10.0);
                 let sz = Vec2::new(w as f32 * fit, h as f32 * fit);
-                if a.animated() {
-                    ui.ctx().request_repaint();
-                }
+
                 let inactive = bg.is_none() && color == muted_col;
                 let want = if inactive {
                     let base = inactive_alpha;

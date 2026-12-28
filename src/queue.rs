@@ -1,24 +1,28 @@
 use crate::config::Repeat;
-use crate::library::Track;
+use crate::library::Song;
 use rand::seq::SliceRandom;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Default)]
 pub struct Queue {
-    pub current: Option<Track>,
+    pub current: Option<Song>,
     pub from_user: bool,
-    pub context: Vec<Track>,
-    pub original: Vec<Track>,
+    pub context: Vec<Song>,
+    pub original: Vec<Song>,
     pub pos: Option<usize>,
-    pub user: VecDeque<Track>,
+    pub user: VecDeque<Song>,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub groups: Vec<Vec<String>>,
     group_of: HashMap<String, usize>,
+    /// Shuffled order (places in `context`) for when the list starts over. It is drawn as soon as somebody
+    /// asks what comes next, so that the song that is announced and preloaded is also the one that plays.
+    again: Option<Vec<usize>>,
 }
 
 impl Queue {
     pub fn set_groups(&mut self, groups: Vec<Vec<String>>) {
+        self.again = None;
         self.group_of.clear();
         for (i, g) in groups.iter().enumerate() {
             for p in g {
@@ -32,37 +36,47 @@ impl Queue {
         self.group_of.get(path).copied()
     }
 
-    fn unitize(&self, tracks: Vec<Track>) -> Vec<Vec<Track>> {
-        let mut units: Vec<Vec<Track>> = Vec::new();
-        let mut placed: HashMap<usize, usize> = HashMap::new();
-        let present: HashMap<String, Track> = tracks
-            .iter()
-            .filter(|t| self.group_of.contains_key(&t.path))
-            .map(|t| (t.path.clone(), t.clone()))
-            .collect();
-        for t in tracks {
+    /// The songs in units that stay together when shuffling: single songs and whole groups, as places in `tracks`.
+    fn units(&self, tracks: &[Song]) -> Vec<Vec<usize>> {
+        let mut units: Vec<Vec<usize>> = Vec::with_capacity(tracks.len());
+        let mut placed: HashSet<usize> = HashSet::new();
+        let present: HashMap<&str, usize> = if self.group_of.is_empty() {
+            HashMap::new()
+        } else {
+            tracks.iter().enumerate().filter(|(_, t)| self.group_of.contains_key(&t.path)).map(|(i, t)| (t.path.as_str(), i)).collect()
+        };
+        for (i, t) in tracks.iter().enumerate() {
             match self.group_of.get(&t.path) {
-                None => units.push(vec![t]),
+                None => units.push(vec![i]),
                 Some(&g) => {
-                    if placed.contains_key(&g) {
-                        continue;
+                    if placed.insert(g) {
+                        units.push(self.groups[g].iter().filter_map(|p| present.get(p.as_str()).copied()).collect());
                     }
-                    let members: Vec<Track> = self.groups[g]
-                        .iter()
-                        .filter_map(|p| present.get(p).cloned())
-                        .collect();
-                    placed.insert(g, units.len());
-                    units.push(members);
                 }
             }
         }
         units
     }
 
-    pub fn play_context(&mut self, tracks: Vec<Track>, start: usize) -> Option<Track> {
+    fn unitize(&self, tracks: Vec<Song>) -> Vec<Vec<Song>> {
+        self.units(&tracks).into_iter().map(|u| u.into_iter().map(|i| tracks[i].clone()).collect()).collect()
+    }
+
+    /// makes sure the order for starting over is known
+    fn draw_again(&mut self) {
+        if self.again.as_ref().is_some_and(|o| o.iter().all(|&i| i < self.context.len())) {
+            return;
+        }
+        let mut units = self.units(&self.context);
+        units.shuffle(&mut rand::thread_rng());
+        self.again = Some(units.into_iter().flatten().collect());
+    }
+
+    pub fn play_context(&mut self, tracks: Vec<Song>, start: usize) -> Option<Song> {
         if start >= tracks.len() {
             return None;
         }
+        self.again = None;
         let start_path = tracks[start].path.clone();
         let mut units = self.unitize(tracks);
         self.original = units.iter().flatten().cloned().collect();
@@ -82,7 +96,7 @@ impl Queue {
         self.current.clone()
     }
 
-    pub fn peek_next(&self) -> Option<Track> {
+    pub fn peek_next(&mut self) -> Option<Song> {
         if let Some(t) = self.user.front() {
             return Some(t.clone());
         }
@@ -94,12 +108,18 @@ impl Queue {
             return self.context.get(pos + 1).cloned();
         }
         if self.repeat == Repeat::All {
-            return self.context.first().cloned();
+            let first = if self.shuffle {
+                self.draw_again();
+                *self.again.as_ref()?.first()?
+            } else {
+                0
+            };
+            return self.context.get(first).cloned();
         }
         None
     }
 
-    pub fn next(&mut self, manual: bool) -> Option<Track> {
+    pub fn next(&mut self, manual: bool) -> Option<Song> {
         if let Some(t) = self.user.pop_front() {
             self.from_user = true;
             self.current = Some(t);
@@ -113,10 +133,9 @@ impl Queue {
             self.pos = Some(pos + 1);
         } else if self.repeat == Repeat::All && !self.context.is_empty() {
             if self.shuffle {
-                let ctx_tracks = std::mem::take(&mut self.context);
-                let mut units = self.unitize(ctx_tracks);
-                units.shuffle(&mut rand::thread_rng());
-                self.context = units.into_iter().flatten().collect();
+                self.draw_again();
+                let order = self.again.take().unwrap_or_default();
+                self.context = order.into_iter().map(|i| self.context[i].clone()).collect();
             }
             self.pos = Some(0);
         } else {
@@ -127,7 +146,7 @@ impl Queue {
         self.current.clone()
     }
 
-    pub fn prev(&mut self) -> Option<Track> {
+    pub fn prev(&mut self) -> Option<Song> {
         let pos = self.pos?;
         if !self.from_user && pos > 0 {
             self.pos = Some(pos - 1);
@@ -142,6 +161,7 @@ impl Queue {
             return;
         }
         self.shuffle = on;
+        self.again = None;
         let Some(pos) = self.pos else { return };
         if on {
             if pos < self.context.len() {
@@ -155,15 +175,15 @@ impl Queue {
                         .count(),
                     None => 0,
                 };
-                let kept: Vec<Track> = rest.drain(..keep).collect();
+                let kept: Vec<Song> = rest.drain(..keep).collect();
                 // Everything in the list that is not playing now comes back, including songs that
                 // were already played: shuffling with a few songs left must not leave you with
                 // only those few.
-                let mut skip: std::collections::HashSet<&str> = kept.iter().map(|t| t.path.as_str()).collect();
+                let mut skip: HashSet<&str> = kept.iter().map(|t| t.path.as_str()).collect();
                 if let Some(cur) = self.context.get(pos) {
                     skip.insert(cur.path.as_str());
                 }
-                let mut tail: Vec<Track> = self.original.iter().filter(|t| !skip.contains(t.path.as_str())).cloned().collect();
+                let mut tail: Vec<Song> = self.original.iter().filter(|t| !skip.contains(t.path.as_str())).cloned().collect();
                 if tail.is_empty() {
                     tail = rest; // no full list known: shuffle what is left
                 }
@@ -181,14 +201,14 @@ impl Queue {
         }
     }
 
-    pub fn upcoming(&self) -> &[Track] {
+    pub fn upcoming(&self) -> &[Song] {
         match self.pos {
             Some(p) if p + 1 < self.context.len() => &self.context[p + 1..],
             _ => &[],
         }
     }
 
-    pub fn jump_upcoming(&mut self, i: usize) -> Option<Track> {
+    pub fn jump_upcoming(&mut self, i: usize) -> Option<Song> {
         let pos = self.pos? + 1 + i;
         if pos >= self.context.len() {
             return None;
@@ -203,6 +223,7 @@ impl Queue {
         if let Some(p) = self.pos {
             let idx = p + 1 + i;
             if idx < self.context.len() {
+                self.again = None;
                 let removed = self.context.remove(idx);
                 if let Some(o) = self.original.iter().position(|t| t.path == removed.path) {
                     self.original.remove(o);
@@ -211,11 +232,11 @@ impl Queue {
         }
     }
 
-    pub fn play_next(&mut self, t: Track) {
+    pub fn play_next(&mut self, t: Song) {
         self.user.push_front(t);
     }
 
-    pub fn enqueue(&mut self, t: Track) {
+    pub fn enqueue(&mut self, t: Song) {
         self.user.push_back(t);
     }
 
@@ -232,7 +253,8 @@ impl Queue {
         if from.0 == to.0 && to.1 >= from.1 && to.1 <= from.1 + count {
             return;
         }
-        let items: Vec<Track> = if from.0 {
+        self.again = None;
+        let items: Vec<Song> = if from.0 {
             if from.1 + count > self.user.len() {
                 return;
             }
@@ -274,14 +296,36 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Track;
 
-    fn tracks(n: usize) -> Vec<Track> {
-        (0..n)
-            .map(|i| Track {
-                path: format!("/{i}"),
-                ..Default::default()
-            })
-            .collect()
+    fn song(path: &str) -> Song {
+        Track { path: path.into(), ..Default::default() }.into()
+    }
+
+    fn tracks(n: usize) -> Vec<Song> {
+        (0..n).map(|i| song(&format!("/{i}"))).collect()
+    }
+
+    #[test]
+    fn starting_over_shuffled_plays_the_song_that_was_announced() {
+        let mut q = Queue { repeat: Repeat::All, shuffle: true, ..Default::default() };
+        q.set_groups(vec![vec!["/3".into(), "/4".into()]]);
+        q.play_context(tracks(12), 0);
+        for _ in 0..200 {
+            let announced = q.peek_next().unwrap();
+            assert_eq!(q.peek_next().unwrap().path, announced.path, "asking twice gives the same answer");
+            assert_eq!(q.next(false).unwrap().path, announced.path);
+            assert_eq!(q.context.len(), 12, "no song gets lost");
+        }
+        // the same after the list changed at the last song
+        while !q.upcoming().is_empty() {
+            q.next(false);
+        }
+        q.peek_next();
+        q.context.truncate(5);
+        q.pos = Some(4);
+        let announced = q.peek_next().unwrap();
+        assert_eq!(q.next(false).unwrap().path, announced.path);
     }
 
     #[test]
@@ -296,7 +340,7 @@ mod tests {
     fn user_queue_goes_first() {
         let mut q = Queue::default();
         q.play_context(tracks(3), 0);
-        q.enqueue(Track { path: "/x".into(), ..Default::default() });
+        q.enqueue(song("/x"));
         assert_eq!(q.peek_next().unwrap().path, "/x");
         assert_eq!(q.next(false).unwrap().path, "/x");
         assert_eq!(q.next(false).unwrap().path, "/1");

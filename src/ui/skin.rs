@@ -32,10 +32,7 @@ impl App {
         let time = ctx.input(|i| i.time);
         let tex = self
             .anim_fx(&path, Fx::plain(512, 0.0))
-            .map(|a| (a.at(time).id(), a.size, a.animated()));
-        if matches!(tex, Some((_, _, true))) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        }
+            .map(|a| (a.at(time).id(), a.size));
         let solid = self.ui.button_opacity.clamp(0.0, 1.0);
         let fallback = c(self.ui.surface).gamma_multiply(solid);
         let layers: Vec<LayerId> = std::iter::once(LayerId::background())
@@ -56,7 +53,7 @@ impl App {
                     list.mutate_shape(egui::layers::ShapeIdx(i), |cs| {
                         if let Shape::Rect(r) = &mut cs.shape {
                             match tex {
-                                Some((tid, size, _)) => {
+                                Some((tid, size)) => {
                                     r.fill = match state as i32 {
                                         0 => Color32::from_gray(235),
                                         1 => Color32::WHITE,

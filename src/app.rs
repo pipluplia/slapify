@@ -4,7 +4,7 @@ use crate::discord::{Discord, Presence};
 use crate::engine::Engine;
 use crate::gfx::{self, Anim, Fx};
 use crate::lastfm::{self, Creds, Match, MatchEntry, Recent, ScrobbleEntry, Top, UserInfo};
-use crate::library::{self, Track};
+use crate::library::{self, Song, Track};
 use crate::lyrics::{self, Lyrics};
 use crate::playlists::{Playlist, Playlists};
 use crate::queue::Queue;
@@ -34,7 +34,7 @@ pub fn fmt_time(s: f32) -> String {
 
 pub enum Msg {
     ScanProgress(usize),
-    ScanDone(Vec<Track>),
+    ScanDone(Vec<Song>),
     Cover(String, Option<egui::ColorImage>, bool),
     CoverFile(String, String),
     CoverUrl(String, String),
@@ -114,7 +114,10 @@ pub enum RightTab {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Region {
+    /// the colours of the theme
     Global,
+    Buttons,
+    Text,
     Background,
     Stickers,
     TopBar,
@@ -157,8 +160,8 @@ pub struct AlbumInfo {
     pub key: String,
     pub name: String,
     pub artist: String,
-    pub count: usize,
-    pub first_path: String,
+    /// where its songs are in the library
+    pub songs: Vec<usize>,
 }
 
 pub struct ArtistInfo {
@@ -267,6 +270,15 @@ pub struct App {
     pub profiles_dirty: bool,
     pub last_save: Instant,
     pub last_session_save: Instant,
+    /// fingerprint of the queue in session.json
+    session_saved: Option<u64>,
+    /// when the window was last drawn
+    drawn_at: Instant,
+    last_cleanup: Instant,
+    /// bringing back the last session: get the song ready but stay quiet
+    restoring: bool,
+    /// the song that is ready was not reported to last.fm as "now playing" yet
+    announce_later: bool,
     pub force_panel_width: bool,
     /// `force_panel_width` as it was when this frame started
     pub panel_width_forced: bool,
@@ -276,11 +288,17 @@ pub struct App {
     pub font_filter: String,
     pub applied_font: String,
 
-    pub library: Vec<Track>,
+    pub library: Vec<Song>,
     pub by_path: HashMap<String, usize>,
     pub albums: Vec<AlbumInfo>,
+    /// where an album is in `albums`, by its key
+    pub album_at: HashMap<String, usize>,
     pub artists: Vec<ArtistInfo>,
+    /// the songs added last (for the home page)
+    pub newest: Vec<usize>,
     pub scanning: bool,
+    /// something changed while a scan was running: do another one right after it
+    rescan_again: bool,
     pub scan_count: usize,
 
     pub playlists: Playlists,
@@ -314,16 +332,20 @@ pub struct App {
 
     pub matches: HashMap<String, MatchEntry>,
     pub pending: Vec<ScrobbleEntry>,
+    /// the listens in `pending` are being sent right now
+    sending: bool,
     pub cover_urls: HashMap<String, String>,
+    pub cover_urls_dirty: bool,
     pub match_win: Option<MatchWin>,
     pub meta_win: Option<MetaWin>,
     pub tools: crate::ui::ToolsState,
+    pub update: crate::update::State,
     pub keep_text: String,
     pub lastfm_token: Option<String>,
 
     pub cover: Option<egui::TextureHandle>,
     /// the full cover picture (for the album-cover background) and a counter that changes with every cover
-    pub cover_image: Option<egui::ColorImage>,
+    pub cover_image: Option<Arc<egui::ColorImage>>,
     pub cover_gen: u64,
     pub last_view: View,
     /// colour of the cover-following glows: moves smoothly to each new cover
@@ -344,7 +366,7 @@ pub struct App {
     pub lyrics_loading: bool,
     pub last_lyric: Option<usize>,
 
-    pub art: HashMap<String, egui::TextureHandle>,
+    pub art: gfx::ArtCache,
     pub art_pending: HashSet<String>,
     /// album pictures: how many of the album's songs were already tried
     art_tries: HashMap<String, usize>,
@@ -376,6 +398,7 @@ pub struct App {
     pub dropped: Vec<String>,
 
     pub edit_mode: bool,
+    pub editor: crate::ui::editor::Editor,
     pub resume: crate::ui::Resume,
     pub edit_target: Region,
     pub regions: Vec<(Region, egui::Rect)>,
@@ -458,24 +481,42 @@ pub fn art_request(pending: &mut HashSet<String>, tx: &Sender<ArtJob>, key: &str
 
 /// where the big cover of a song is kept once it has been shown
 fn saved_cover(path: &str) -> std::path::PathBuf {
-    config::cache_dir().join("covers").join(format!("{:x}.png", md5::compute(path.as_bytes())))
+    config::cache_dir().join("covers").join(format!("{:x}.jpg", md5::compute(path.as_bytes())))
+}
+
+/// reads it back (older versions wrote png files, several times the size)
+fn load_saved_cover(path: &str, max: u32) -> Option<([usize; 2], Vec<u8>)> {
+    let f = saved_cover(path);
+    library::load_image_file(&f.to_string_lossy(), max).or_else(|| library::load_image_file(&f.with_extension("png").to_string_lossy(), max))
+}
+
+/// Keeps the folder with the covers from growing forever: the ones that were not played for the longest time go.
+fn trim_saved_covers(dir: &std::path::Path, keep: usize) {
+    let Ok(list) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(SystemTime, std::path::PathBuf)> =
+        list.flatten().filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, e.path()))).collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_unstable();
+    for (_, f) in &files[..files.len() - keep] {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 fn deliver_cover(tx: &Sender<Msg>, ctx: &egui::Context, path: &str, size: [usize; 2], rgba: Vec<u8>, remote: bool) {
-    let file = {
-        let _ = std::fs::create_dir_all(config::cache_dir().join("covers"));
-        let f = saved_cover(path);
-        match image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, rgba.clone()) {
-            Some(img) if img.save(&f).is_ok() => Some(f.to_string_lossy().to_string()),
-            _ => None,
-        }
-    };
+    // shown first, written to the disk (for the system's media overlay) after that
     let img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
     let _ = tx.send(Msg::Cover(path.to_string(), Some(img), remote));
-    if let Some(f) = file {
-        let _ = tx.send(Msg::CoverFile(path.to_string(), f));
-    }
     ctx.request_repaint();
+    let f = saved_cover(path);
+    let _ = std::fs::create_dir_all(config::cache_dir().join("covers"));
+    let Some(img) = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, rgba) else { return };
+    if image::DynamicImage::ImageRgba8(img).into_rgb8().save(&f).is_ok() {
+        let _ = std::fs::remove_file(f.with_extension("png"));
+        let _ = tx.send(Msg::CoverFile(path.to_string(), f.to_string_lossy().to_string()));
+        ctx.request_repaint();
+    }
 }
 
 impl App {
@@ -489,7 +530,7 @@ impl App {
                 let r = match &job.src {
                     // a cover found online for the player is used in the lists too
                     ArtSrc::Audio(p) => library::load_cover(p, 256)
-                        .or_else(|| library::load_image_file(&saved_cover(p).to_string_lossy(), 256)),
+                        .or_else(|| load_saved_cover(p, 256)),
                     ArtSrc::Image(p) => library::load_image_file(p, 512),
                     ArtSrc::Url(u) => lastfm::download(u).and_then(|b| library::decode_square(&b, 256)),
                 };
@@ -497,7 +538,7 @@ impl App {
                 let _ = tx.send(Msg::Art(job.key, img));
                 ctx.request_repaint();
             }
-            // pictures of server songs have their own thread: a slow server never holds up local ones
+            // pictures from the network have their own thread: a slow server never holds up local ones
             let (net_tx, net_rx) = channel::<ArtJob>();
             {
                 let (tx, ctx) = (tx.clone(), ctx.clone());
@@ -509,7 +550,12 @@ impl App {
             }
             std::thread::spawn(move || {
                 for job in art_rx {
-                    if matches!(&job.src, ArtSrc::Audio(p) if crate::remote::is_remote(p)) {
+                    let far = match &job.src {
+                        ArtSrc::Audio(p) => crate::remote::is_remote(p),
+                        ArtSrc::Url(_) => true,
+                        ArtSrc::Image(_) => false,
+                    };
+                    if far {
                         let _ = net_tx.send(job);
                     } else {
                         work(job, &tx, &ctx);
@@ -541,17 +587,27 @@ impl App {
             .unwrap_or_else(|| profiles[0].clone());
         theme::apply(&cc.egui_ctx, &ui, None);
 
-        let mut library: Vec<Track> = config::load("library.json");
-        for t in library.iter_mut() {
-            t.apply_fix(settings.split_artists, &settings.artist_keep);
-        }
+        let mut library: Vec<Song> = config::load("library.json");
+        library::fix_all(&mut library, settings.split_artists, &settings.artist_keep);
         let playlists: Playlists = config::load("playlists.json");
         let groups: Vec<Vec<String>> = config::load("groups.json");
-        let matches: HashMap<String, MatchEntry> = config::load("matches.json");
+        let mut matches: HashMap<String, MatchEntry> = config::load("matches.json");
+        // Automatic matches without an album or a real cover came from an unreadable page (older versions kept
+        // those): the song is looked up again when it plays.
+        matches.retain(|_, m| m.manual || lastfm::real_cover(&m.cover_url) || (m.cover_url.is_empty() && !m.album.is_empty()));
         let pending: Vec<ScrobbleEntry> = config::load("pending.json");
         let mut cover_urls: HashMap<String, String> = config::load("cover_urls.json");
         // "nothing found" may only have been a network problem: ask again after a restart
         cover_urls.retain(|_, u| u != "none");
+        // a stand-in for a missing cover was once taken for the cover, and kept as the picture of the song
+        cover_urls.retain(|path, u| {
+            let star = lastfm::is_star(u);
+            if star {
+                let _ = std::fs::remove_file(saved_cover(path));
+                let _ = std::fs::remove_file(saved_cover(path).with_extension("png"));
+            }
+            !star
+        });
 
         let player = Engine::new(settings.volume, settings.volume_exp);
         let mut queue = Queue::default();
@@ -577,6 +633,11 @@ impl App {
             profiles_dirty: false,
             last_save: Instant::now(),
             last_session_save: Instant::now(),
+            session_saved: None,
+            drawn_at: Instant::now(),
+            last_cleanup: Instant::now(),
+            restoring: false,
+            announce_later: false,
             force_panel_width: true,
             panel_width_forced: false,
             unmute_volume: 0.0,
@@ -586,8 +647,11 @@ impl App {
             library,
             by_path: HashMap::new(),
             albums: vec![],
+            album_at: HashMap::new(),
             artists: vec![],
+            newest: vec![],
             scanning: false,
+            rescan_again: false,
             scan_count: 0,
             playlists,
             playlists_dirty: false,
@@ -614,10 +678,13 @@ impl App {
             seeking: None,
             matches,
             pending,
+            sending: false,
             cover_urls,
+            cover_urls_dirty: false,
             match_win: None,
             meta_win: None,
             tools: Default::default(),
+            update: Default::default(),
             keep_text: String::new(),
             lastfm_token: None,
             cover: None,
@@ -637,7 +704,8 @@ impl App {
             lyrics: None,
             lyrics_loading: false,
             last_lyric: None,
-            art: HashMap::new(),
+            // about 250 album covers
+            art: gfx::ArtCache::new(64 * 1024 * 1024),
             art_pending: HashSet::new(),
             art_tries: HashMap::new(),
             anims: HashMap::new(),
@@ -663,6 +731,7 @@ impl App {
             right_tab: RightTab::Queue,
             dropped: vec![],
             edit_mode: false,
+            editor: Default::default(),
             resume: Default::default(),
             edit_target: Region::Global,
             regions: vec![],
@@ -713,7 +782,11 @@ impl App {
         app.scan_fonts();
         app.apply_identity();
         app.refresh_launcher();
+        if app.settings.update_check {
+            app.check_update(true);
+        }
         app.open_panels = [app.ui.show_right_panel, false, false];
+        std::thread::spawn(|| trim_saved_covers(&config::cache_dir().join("covers"), 1500));
         app
     }
 
@@ -799,8 +872,11 @@ impl App {
     }
 
     fn dance_tick(&mut self, dt: f32) {
+        // nothing dances while the window is minimized or hidden
+        let seen = self.drawn_at.elapsed() < Duration::from_millis(500);
         let (level, beats, active) = match self.player.as_ref() {
-            Some(p) if !self.paused && p.has_track() => (p.level(), p.beats(), true),
+            Some(p) if seen && !self.paused && p.has_track() => (p.level(), p.beats(), true),
+            Some(p) => (0.0, p.beats(), false),
             _ => (0.0, self.dance_beats, false),
         };
         if active && beats != self.dance_beats {
@@ -927,40 +1003,71 @@ impl App {
     }
 
     pub fn reapply_library_settings(&mut self) {
-        let (en, keep) = (self.settings.split_artists, self.settings.artist_keep.clone());
-        for t in self.library.iter_mut() {
-            t.apply_fix(en, &keep);
-        }
+        library::fix_all(&mut self.library, self.settings.split_artists, &self.settings.artist_keep);
         self.rebuild_index();
     }
 
+    /// Has to be called whenever songs were added, removed, moved or changed.
     pub fn rebuild_index(&mut self) {
+        // the selection is a list of places, and the songs may have moved
+        let marked: Vec<String> = if self.selected.is_empty() {
+            Vec::new()
+        } else {
+            self.by_path.iter().filter(|(_, i)| self.selected.contains(i)).map(|(p, _)| p.clone()).collect()
+        };
         self.by_path = self.library.iter().enumerate().map(|(i, t)| (t.path.clone(), i)).collect();
+        self.selected = marked.iter().filter_map(|p| self.by_path.get(p).copied()).collect();
+        self.sel_anchor = None;
         let mut albums: HashMap<String, AlbumInfo> = HashMap::new();
-        let mut artists: HashMap<String, usize> = HashMap::new();
-        for t in &self.library {
-            albums
-                .entry(t.album_key())
-                .and_modify(|a| a.count += 1)
-                .or_insert_with(|| AlbumInfo {
-                    key: t.album_key(),
-                    name: if t.album.is_empty() { "Unknown Album".into() } else { t.album.clone() },
-                    artist: t.shown_album_artist().to_string(),
-                    count: 1,
-                    first_path: t.path.clone(),
-                });
-            *artists.entry(t.artist.clone()).or_insert(0) += 1;
+        let mut artists: HashMap<&str, usize> = HashMap::new();
+        for (i, t) in self.library.iter().enumerate() {
+            let key = t.album_key();
+            match albums.get_mut(&key) {
+                Some(a) => a.songs.push(i),
+                None => {
+                    let name = if t.album.is_empty() { "Unknown Album".into() } else { t.album.clone() };
+                    let artist = t.shown_album_artist().to_string();
+                    albums.insert(key.clone(), AlbumInfo { key, name, artist, songs: vec![i] });
+                }
+            }
+            *artists.entry(&t.artist).or_insert(0) += 1;
         }
-        let mut albums: Vec<AlbumInfo> = albums.into_values().collect();
-        albums.sort_by_key(|a| (a.artist.to_lowercase(), a.name.to_lowercase()));
-        let mut artists: Vec<ArtistInfo> = artists.into_iter().map(|(name, count)| ArtistInfo { name, count }).collect();
-        artists.sort_by_key(|a| a.name.to_lowercase());
-        self.albums = albums;
+        let mut artists: Vec<ArtistInfo> = artists.into_iter().map(|(name, count)| ArtistInfo { name: name.to_string(), count }).collect();
+        // (the exact spelling decides between names that only differ in case, so the order is always the same)
+        artists.sort_by_cached_key(|a| (a.name.to_lowercase(), a.name.clone()));
         self.artists = artists;
+        let mut albums: Vec<AlbumInfo> = albums.into_values().collect();
+        albums.sort_by_cached_key(|a| (a.artist.to_lowercase(), a.name.to_lowercase(), a.key.clone()));
+        self.album_at = albums.iter().enumerate().map(|(i, a)| (a.key.clone(), i)).collect();
+        self.albums = albums;
+        let mut newest: Vec<usize> = (0..self.library.len()).collect();
+        newest.sort_by_key(|&i| std::cmp::Reverse(self.library[i].mtime));
+        newest.truncate(12);
+        self.newest = newest;
         self.data_version += 1;
-        let prefix = crate::remote::cache_dir().to_string_lossy().to_string();
+        self.share_library();
+    }
+
+    /// The songs of an album, as places in the library.
+    pub fn album_songs(&self, key: &str) -> &[usize] {
+        self.album_at.get(key).and_then(|&i| self.albums.get(i)).map(|a| a.songs.as_slice()).unwrap_or_default()
+    }
+
+    /// The songs that share a small cover picture (see `Track::art_key`).
+    fn art_songs(&self, key: &str) -> Vec<usize> {
+        let Some(key) = key.strip_prefix("album:") else { return Vec::new() };
+        match self.album_songs(key) {
+            // a song without an album has a picture of its own: the path is part of the key
+            [] => key.rsplit_once('\u{1f}').and_then(|(_, p)| self.by_path.get(p)).copied().into_iter().collect(),
+            songs => songs.to_vec(),
+        }
+    }
+
+    /// hands the songs to the song server (nothing while it is off)
+    fn share_library(&self) {
         if let Ok(mut sh) = self.server_shared.lock() {
-            sh.set(&self.library, &prefix);
+            let songs = if self.server.is_some() { &self.library[..] } else { &[] };
+            sh.set(songs, &crate::remote::cache_dir().to_string_lossy());
         }
         self.share_lists();
     }
@@ -972,14 +1079,13 @@ impl App {
         let (en, keep) = (self.settings.split_artists, self.settings.artist_keep.clone());
         // a song you already have as a file is not listed a second time
         let have: HashSet<(String, String)> = self.library.iter().map(|t| (t.title.to_lowercase(), t.first_artist().to_lowercase())).collect();
-        let list: Vec<Track> = self
+        for r in self.remote.iter_mut() {
+            library::fix_all(std::slice::from_mut(&mut r.track), en, &keep);
+        }
+        let list: Vec<Song> = self
             .remote
             .iter()
-            .map(|r| {
-                let mut t = r.track.clone();
-                t.apply_fix(en, &keep);
-                t
-            })
+            .map(|r| r.track.clone())
             .filter(|t| !have.contains(&(t.title.to_lowercase(), t.first_artist().to_lowercase())))
             .collect();
         self.library.extend(list);
@@ -1000,6 +1106,7 @@ impl App {
         self.server = None;
         self.server_ip_shown = false;
         if !self.settings.server_enabled {
+            self.share_library();
             return;
         }
         self.server_ip = crate::server::local_ip();
@@ -1011,16 +1118,12 @@ impl App {
                 self.say(e);
             }
         }
-        let prefix = crate::remote::cache_dir().to_string_lossy().to_string();
-        if let Ok(mut sh) = self.server_shared.lock() {
-            sh.set(&self.library, &prefix);
-        }
-        self.share_lists();
+        self.share_library();
     }
 
     /// hands the playlists to the song server, or takes them away when sharing is off
     pub fn share_lists(&self) {
-        let lists = if self.settings.share_playlists { self.playlists.shared() } else { Vec::new() };
+        let lists = if self.settings.share_playlists && self.server.is_some() { self.playlists.shared() } else { Vec::new() };
         if let Ok(mut sh) = self.server_shared.lock() {
             sh.lists = lists;
         }
@@ -1041,7 +1144,7 @@ impl App {
             .filter(|t| !t.path.starts_with(&remote_dir))
             .map(|t| ((t.title.to_lowercase(), t.first_artist().to_lowercase()), t.path.clone()))
             .collect();
-        let items: Vec<(String, Track, String)> = list
+        let items: Vec<(String, Song, String)> = list
             .songs
             .iter()
             .filter_map(|id| {
@@ -1150,27 +1253,61 @@ impl App {
                     }
                     a.remote = list;
                     a.remote_lists = lists;
-                    config::save("remote.json", &a.remote);
+                    config::save_compact("remote.json", &a.remote);
                     a.merge_remote();
                     a.rebuild_index();
-                    config::save("library.json", &a.library);
+                    config::save_compact("library.json", &a.library);
+                    a.fetch_remote_covers();
                 }
                 Err(e) => a.say(e),
             });
         });
     }
 
+    /// Downloads the album covers of the connected server, so they are there before they are scrolled to.
+    fn fetch_remote_covers(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::remote::stop_covers();
+        if crate::remote::NO_COVERS.load(Relaxed) {
+            return;
+        }
+        let mut albums: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for r in &self.remote {
+            let songs = albums.entry(r.track.art_key()).or_default();
+            if songs.len() < 3 {
+                songs.push(r.track.path.clone());
+            }
+        }
+        let albums: Vec<Vec<String>> = albums.into_values().collect();
+        if albums.is_empty() {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let new = crate::remote::all_covers(&crate::remote::cache_dir(), &albums, || ctx.request_repaint());
+            run(&tx, &ctx, move |a| {
+                // the lists may have given up on some of them while the server was busy
+                a.retry_missing_art();
+                match new {
+                    Some(n) if n > 0 => a.say(format!("downloaded {}", crate::ui::count(n, "album cover"))),
+                    _ => {}
+                }
+            });
+        });
+    }
+
     pub fn clear_remote(&mut self) {
+        crate::remote::stop_covers();
         self.remote.clear();
         self.remote_lists.clear();
-        config::save("remote.json", &self.remote);
+        config::save_compact("remote.json", &self.remote);
         self.merge_remote();
         self.rebuild_index();
-        config::save("library.json", &self.library);
+        config::save_compact("library.json", &self.library);
     }
 
     /// a song that lives on the server is downloaded first, then played
-    fn fetch_remote(&mut self, track: &Track) -> bool {
+    fn fetch_remote(&mut self, track: &Song) -> bool {
         if std::path::Path::new(&track.path).exists() {
             return false;
         }
@@ -1183,7 +1320,7 @@ impl App {
     }
 
     /// downloads a server song in the background (once). When it is done and it is the current song, it starts.
-    fn spawn_download(&mut self, track: &Track) {
+    fn spawn_download(&mut self, track: &Song) {
         let Some(url) = self.remote.iter().find(|r| r.track.path == track.path).map(|r| r.url.clone()) else { return };
         if !self.remote_dl.insert(track.path.clone()) {
             return;
@@ -1236,7 +1373,7 @@ impl App {
             self.say("add a music folder in settings first");
             return;
         };
-        let items: Vec<(Track, String)> = idx
+        let items: Vec<(Song, String)> = idx
             .iter()
             .filter_map(|&i| self.library.get(i))
             .filter_map(|t| self.remote.iter().find(|r| r.track.path == t.path).map(|r| (t.clone(), r.url.clone())))
@@ -1276,7 +1413,7 @@ impl App {
             run(&tx, &ctx, move |a| {
                 if !saved.is_empty() {
                     a.remote.retain(|r| !saved.contains(&r.track.path));
-                    config::save("remote.json", &a.remote);
+                    config::save_compact("remote.json", &a.remote);
                     a.say(format!("saved {} song(s) to your music folder", saved.len()));
                     a.merge_remote();
                     a.rebuild_index();
@@ -1290,6 +1427,8 @@ impl App {
 
     pub fn rescan(&mut self) {
         if self.scanning {
+            // (the folders may be different by now)
+            self.rescan_again = true;
             return;
         }
         self.scanning = true;
@@ -1297,7 +1436,7 @@ impl App {
         let dirs = self.settings.music_dirs.clone();
         let extra = self.settings.extra_files.clone();
         let (en, keep) = (self.settings.split_artists, self.settings.artist_keep.clone());
-        let cache: HashMap<String, Track> = self.library.iter().map(|t| (t.path.clone(), t.clone())).collect();
+        let cache: HashMap<String, Song> = self.library.iter().map(|t| (t.path.clone(), t.clone())).collect();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -1305,9 +1444,7 @@ impl App {
                 let _ = tx.send(Msg::ScanProgress(n));
                 ctx.request_repaint();
             });
-            for t in tracks.iter_mut() {
-                t.apply_fix(en, &keep);
-            }
+            library::fix_all(&mut tracks, en, &keep);
             let _ = tx.send(Msg::ScanDone(tracks));
             ctx.request_repaint();
         });
@@ -1351,7 +1488,7 @@ impl App {
                 .get(*i)
                 .map(|l| l.tracks.iter().filter_map(|p| self.by_path.get(p).copied()).collect())
                 .unwrap_or_default(),
-            View::Album(key) => (0..lib.len()).filter(|&i| lib[i].album_key() == *key).collect(),
+            View::Album(key) => self.album_songs(key).to_vec(),
             View::Artist(name) => (0..lib.len()).filter(|&i| lib[i].artist == *name).collect(),
             _ => vec![],
         };
@@ -1382,7 +1519,13 @@ impl App {
     pub fn anim_fx(&mut self, path: &str, fx: Fx) -> Option<&Anim> {
         let key = fx.key(path);
         if self.anims.contains_key(&key) {
-            return self.anims.get(&key);
+            let a = self.anims.get(&key)?;
+            a.used.set(Instant::now());
+            if a.animated() {
+                // back when the next picture is due, not earlier
+                self.ctx.request_repaint_after(a.next_change(self.ctx.input(|i| i.time)));
+            }
+            return Some(a);
         }
         if self.anim_pending.insert(key.clone()) {
             // other versions of the same picture at the same size (older slider values) are dropped, so dragging
@@ -1421,11 +1564,7 @@ impl App {
         }
         let t = self.ctx.input(|i| i.time);
         let a = self.anim(image, 256, 0.0)?;
-        let frame = (a.at(t).id(), a.size);
-        if a.animated() {
-            self.ctx.request_repaint_after(std::time::Duration::from_millis(40));
-        }
-        Some(frame)
+        Some((a.at(t).id(), a.size))
     }
 
     pub fn icon_tex(&mut self, name: &str) -> Option<(egui::TextureId, [usize; 2], bool)> {
@@ -1436,13 +1575,13 @@ impl App {
     }
 
     pub fn play_indices(&mut self, idx: &[usize], start: usize) {
-        let tracks: Vec<Track> = idx.iter().filter_map(|&i| self.library.get(i).cloned()).collect();
+        let tracks: Vec<Song> = idx.iter().filter_map(|&i| self.library.get(i).cloned()).collect();
         if let Some(t) = self.queue.play_context(tracks, start) {
             self.start_track(t);
         }
     }
 
-    pub fn start_track(&mut self, track: Track) {
+    pub fn start_track(&mut self, track: Song) {
         if self.fetch_remote(&track) {
             // silence the previous song: otherwise its end would skip the song being downloaded
             if let Some(p) = self.player.as_mut() {
@@ -1456,6 +1595,9 @@ impl App {
             return;
         };
         p.fade_ms = fade;
+        if self.restoring {
+            p.pause();
+        }
         if let Err(e) = p.play_now(&track.path) {
             p.stop();
             self.say(format!("cannot play {}: {e}", track.title));
@@ -1468,14 +1610,16 @@ impl App {
             }
             return;
         }
-        p.resume();
-        self.paused = false;
+        if !self.restoring {
+            p.resume();
+        }
+        self.paused = self.restoring;
         self.skip_chain = 0;
         self.begin_track(track);
         self.prefetch_next();
     }
 
-    fn begin_track(&mut self, track: Track) {
+    fn begin_track(&mut self, track: Song) {
         self.played = 0.0;
         self.scrobbled = false;
         self.counted = false;
@@ -1501,13 +1645,13 @@ impl App {
         let existing_url = self.cover_urls.get(&t.path).filter(|u| u.starts_with("http")).cloned();
         let auto = self.settings.auto_match;
         // private songs are never sent to last.fm
-        let now_playing = self.settings.scrobble && self.scrobbling() && !self.flags.private.contains(&track.path);
+        let now_playing = !self.restoring && self.settings.scrobble && self.scrobbling() && !self.flags.private.contains(&track.path);
+        self.announce_later = self.restoring;
         let online = self.settings.fetch_lyrics_online;
         let siblings: Vec<String> = if track.album.is_empty() {
             Vec::new()
         } else {
-            let key = track.album_key();
-            self.library.iter().filter(|x| x.path != track.path && x.album_key() == key).take(6).map(|x| x.path.clone()).collect()
+            self.album_songs(&track.album_key()).iter().map(|&i| &self.library[i].path).filter(|p| **p != track.path).take(6).cloned().collect()
         };
         std::thread::spawn(move || {
             let local = library::load_cover(&t.path, 640).or_else(|| siblings.iter().find_map(|p| library::load_cover(p, 640)));
@@ -1611,6 +1755,11 @@ impl App {
             return;
         }
         let was_paused = self.paused;
+        if was_paused && std::mem::take(&mut self.announce_later) {
+            // a song from the last session: the listen starts now
+            self.started_unix = now_unix();
+            self.announce();
+        }
         let fade = self.settings.fade_ms;
         if let Some(p) = self.player.as_mut() {
             p.fade_ms = fade;
@@ -1624,6 +1773,19 @@ impl App {
         self.last_tick = Instant::now();
         self.sync_discord();
         self.sync_media();
+    }
+
+    /// tells last.fm which song is playing
+    fn announce(&self) {
+        let Some(t) = self.queue.current.clone() else { return };
+        // private songs are never sent to last.fm
+        if !self.settings.scrobble || !self.scrobbling() || self.flags.private.contains(&t.path) {
+            return;
+        }
+        let (creds, (artist, title, album)) = (self.creds(), self.meta(&t));
+        std::thread::spawn(move || {
+            let _ = lastfm::now_playing(&creds, &artist, &title, &album, t.duration);
+        });
     }
 
     pub fn next_track(&mut self, manual: bool) {
@@ -1798,24 +1960,24 @@ impl App {
     }
 
     pub fn flush_pending(&mut self) {
-        if self.pending.is_empty() || !self.logged_in() {
+        if self.sending || self.pending.is_empty() || !self.logged_in() {
             return;
         }
-        let batch = std::mem::take(&mut self.pending);
-        config::save("pending.json", &self.pending);
-        self.send_scrobbles(batch);
-    }
-
-    fn send_scrobbles(&self, batch: Vec<ScrobbleEntry>) {
+        self.sending = true;
+        let batch = self.pending.clone();
         let creds = self.creds();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let r = lastfm::scrobble(&creds, &batch);
+            let (sent, r) = lastfm::scrobble(&creds, &batch);
             run(&tx, &ctx, move |a| {
-                if let Err(e) = r {
-                    a.pending.extend(batch);
-                    config::save("pending.json", &a.pending);
-                    a.say(format!("scrobble failed, will retry later ({e})"));
+                a.sending = false;
+                // they stay in the file until they have arrived, so closing the app now loses nothing
+                a.pending.drain(..sent.min(a.pending.len()));
+                config::save("pending.json", &a.pending);
+                match r {
+                    Err(e) => a.say(format!("scrobble failed, will retry later ({e})")),
+                    // (one that was added in the meantime)
+                    Ok(()) => a.flush_pending(),
                 }
             });
         });
@@ -1834,17 +1996,16 @@ impl App {
             timestamp: self.started_unix,
             duration: t.duration,
         };
-        let mut batch = std::mem::take(&mut self.pending);
-        batch.push(entry);
+        self.pending.push(entry);
         config::save("pending.json", &self.pending);
-        self.send_scrobbles(batch);
+        self.flush_pending();
     }
 
     pub fn open_match_win(&mut self, i: usize) {
         let Some(t) = self.library.get(i).cloned() else { return };
         let (artist, title, album) = self.meta(&t);
         self.match_win = Some(MatchWin {
-            path: t.path,
+            path: t.path.clone(),
             artist,
             title,
             album,
@@ -1855,8 +2016,8 @@ impl App {
 
     pub fn rematch(&mut self, path: &str) {
         self.matches.remove(path);
-        self.cover_urls.remove(path);
-        config::save("matches.json", &self.matches);
+        self.cover_urls_dirty |= self.cover_urls.remove(path).is_some();
+        config::save_compact("matches.json", &self.matches);
         if let Some(t) = self.queue.current.clone() {
             if t.path == path {
                 self.begin_track_refresh(t);
@@ -1864,7 +2025,7 @@ impl App {
         }
     }
 
-    pub fn begin_track_refresh(&mut self, t: Track) {
+    pub fn begin_track_refresh(&mut self, t: Song) {
         let creds = self.creds();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let has_local = self.cover.is_some() && !self.cover_remote;
@@ -2393,44 +2554,84 @@ impl App {
         }
     }
 
+    /// Writes everything, changed or not.
     pub fn save_all(&mut self) {
-        config::save("settings.json", &self.settings);
-        config::save("playlists.json", &self.playlists);
-        self.share_lists();
-        config::save("profiles.json", &self.profiles);
-        config::save("matches.json", &self.matches);
+        self.settings_dirty = true;
+        self.playlists_dirty = true;
+        self.profiles_dirty = true;
+        self.flags_dirty = true;
+        self.cover_urls_dirty = true;
+        self.save_changed();
+        config::save_compact("matches.json", &self.matches);
         config::save("pending.json", &self.pending);
-        config::save("cover_urls.json", &self.cover_urls);
-        config::save("songflags.json", &self.flags);
-        self.flags_dirty = false;
-        self.settings_dirty = false;
-        self.playlists_dirty = false;
-        self.profiles_dirty = false;
+    }
+
+    fn unsaved(&self) -> bool {
+        self.settings_dirty || self.playlists_dirty || self.profiles_dirty || self.flags_dirty || self.cover_urls_dirty
+    }
+
+    /// Writes the files whose contents changed. (Matches and scrobbles are written where they change.)
+    fn save_changed(&mut self) {
+        if std::mem::take(&mut self.settings_dirty) {
+            config::save("settings.json", &self.settings);
+        }
+        if std::mem::take(&mut self.playlists_dirty) {
+            config::save("playlists.json", &self.playlists);
+        }
+        if std::mem::take(&mut self.profiles_dirty) {
+            config::save("profiles.json", &self.profiles);
+        }
+        if std::mem::take(&mut self.flags_dirty) {
+            config::save("songflags.json", &self.flags);
+        }
+        if std::mem::take(&mut self.cover_urls_dirty) {
+            config::save_compact("cover_urls.json", &self.cover_urls);
+        }
+        // (sharing playlists is a setting, so this may have changed with either file)
+        self.share_lists();
         self.last_save = Instant::now();
     }
 
     /// Writes what is playing (song, position, queue) so the next start can pick it up.
-    pub fn save_session(&self) {
-        let paths = |v: &[Track]| v.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
-        let s = match &self.queue.current {
-            Some(cur) => config::Session {
-                current: cur.path.clone(),
-                position: self.position(),
-                context: paths(&self.queue.context),
-                original: paths(&self.queue.original),
-                pos: self.queue.pos,
-                user: self.queue.user.iter().map(|t| t.path.clone()).collect(),
-                shuffle: self.queue.shuffle,
-                from_user: self.queue.from_user,
-            },
-            None => config::Session::default(),
+    pub fn save_session(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let q = &self.queue;
+        let now = match &q.current {
+            Some(cur) => config::SessionNow { current: cur.path.clone(), position: self.position(), pos: q.pos, from_user: q.from_user },
+            None => config::SessionNow::default(),
         };
-        config::save("session.json", &s);
+        // the queue can be thousands of songs long: it is only written when it is a different one
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        q.current.is_some().hash(&mut h);
+        q.shuffle.hash(&mut h);
+        for t in q.context.iter().chain(&q.original).chain(&q.user) {
+            t.path.hash(&mut h);
+        }
+        (q.context.len(), q.original.len()).hash(&mut h);
+        let print = h.finish();
+        if self.session_saved != Some(print) {
+            let s = match &q.current {
+                Some(_) => config::Session {
+                    current: now.current.clone(),
+                    position: now.position,
+                    context: q.context.iter().map(|t| t.path.clone()).collect(),
+                    original: q.original.iter().map(|t| t.path.clone()).collect(),
+                    pos: now.pos,
+                    user: q.user.iter().map(|t| t.path.clone()).collect(),
+                    shuffle: q.shuffle,
+                    from_user: now.from_user,
+                },
+                None => config::Session::default(),
+            };
+            config::save_compact("session.json", &s);
+            self.session_saved = Some(print);
+        }
+        config::save_compact("session_now.json", &now);
     }
 
     /// Brings back the song and queue from the last session, paused at the saved position.
     fn restore_session(&mut self) {
-        let s: config::Session = config::load("session.json");
+        let s = config::load_session();
         if s.current.is_empty() {
             return;
         }
@@ -2439,7 +2640,7 @@ impl App {
         if !std::path::Path::new(&cur.path).exists() {
             return;
         }
-        let list = |app: &Self, v: &[String]| v.iter().filter_map(|p| find(app, p)).collect::<Vec<Track>>();
+        let list = |app: &Self, v: &[String]| v.iter().filter_map(|p| find(app, p)).collect::<Vec<Song>>();
         let (context, original, user) = (list(self, &s.context), list(self, &s.original), list(self, &s.user));
         self.queue.context = context;
         self.queue.original = original;
@@ -2450,7 +2651,9 @@ impl App {
         self.queue.shuffle = s.shuffle;
         self.queue.from_user = s.from_user;
         self.queue.current = Some(cur.clone());
+        self.restoring = true;
         self.start_track(cur);
+        self.restoring = false;
         if self.player.as_ref().map(|p| p.has_track()).unwrap_or(false) {
             // stop a little before the very end so "finish the rest" still has a rest
             let dur = self.duration();
@@ -2460,9 +2663,6 @@ impl App {
                     p.seek(pos);
                 }
             }
-            if !self.paused {
-                self.toggle_pause();
-            }
         }
         self.apply_identity();
     }
@@ -2471,7 +2671,7 @@ impl App {
     pub fn restart(&mut self) {
         self.save_all();
         self.save_session();
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = crate::update::exe() {
             let _ = std::process::Command::new(exe)
                 .args(std::env::args().skip(1))
                 .env("SLOPPIFY_RESTART_DELAY_MS", "600")
@@ -2488,10 +2688,34 @@ impl App {
             self.save_session();
             self.last_session_save = Instant::now();
         }
-        if (self.settings_dirty || self.playlists_dirty || self.profiles_dirty || self.flags_dirty)
-            && self.last_save.elapsed() > Duration::from_secs(1)
-        {
-            self.save_all();
+        if self.unsaved() && self.last_save.elapsed() > Duration::from_secs(1) {
+            self.save_changed();
+        }
+    }
+
+    /// Puts a finished scan into the library.
+    fn scan_done(&mut self, mut tracks: Vec<Song>) {
+        self.scanning = false;
+        // songs that were dropped onto the window while the scan was running are not in its list
+        let found: HashSet<&str> = tracks.iter().map(|t| t.path.as_str()).collect();
+        let missed: Vec<Song> = self
+            .settings
+            .extra_files
+            .iter()
+            .filter(|p| !found.contains(p.as_str()) && std::path::Path::new(p).is_file())
+            .filter_map(|p| self.library.get(*self.by_path.get(p)?).cloned())
+            .collect();
+        tracks.extend(missed);
+        tracks.sort_by(|a, b| a.path.cmp(&b.path));
+        let before = std::mem::replace(&mut self.library, tracks);
+        self.merge_remote();
+        // most scans find nothing new: then there is nothing to work out or write either
+        if self.library != before {
+            self.rebuild_index();
+            config::save_compact("library.json", &self.library);
+        }
+        if std::mem::take(&mut self.rescan_again) {
+            self.rescan();
         }
     }
 
@@ -2499,13 +2723,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::ScanProgress(n) => self.scan_count = n,
-                Msg::ScanDone(tracks) => {
-                    self.library = tracks;
-                    self.merge_remote();
-                    self.scanning = false;
-                    self.rebuild_index();
-                    config::save("library.json", &self.library);
-                }
+                Msg::ScanDone(tracks) => self.scan_done(tracks),
                 Msg::Cover(path, img, remote) => {
                     // the lists may have given up on this album before the player found its cover
                     if let Some(key) = self.by_path.get(&path).and_then(|&i| self.library.get(i)).map(|t| t.art_key()) {
@@ -2517,6 +2735,7 @@ impl App {
                     if self.queue.current.as_ref().map(|t| t.path.as_str()) == Some(path.as_str()) {
                         if let Some(i) = img {
                             self.cover_color = gfx::dominant(&i);
+                            let i = Arc::new(i);
                             self.cover_image = Some(i.clone());
                             self.cover_gen += 1;
                             self.cover = Some(self.ctx.load_texture("cover", i, egui::TextureOptions::LINEAR));
@@ -2535,7 +2754,7 @@ impl App {
                     let current = self.queue.current.as_ref().map(|t| t.path.as_str()) == Some(path.as_str());
                     if self.cover_urls.get(&path) != Some(&url) {
                         self.cover_urls.insert(path, url);
-                        self.settings_dirty = true;
+                        self.cover_urls_dirty = true;
                     }
                     if current {
                         self.sync_discord();
@@ -2551,7 +2770,7 @@ impl App {
                     let manual = self.matches.get(&path).map(|m| m.manual).unwrap_or(false);
                     if let (Some(e), false) = (entry, manual) {
                         self.matches.insert(path, e);
-                        config::save("matches.json", &self.matches);
+                        config::save_compact("matches.json", &self.matches);
                         self.sync_media();
                         self.sync_discord();
                     }
@@ -2567,8 +2786,9 @@ impl App {
                         // this song has no usable picture: try the other songs of the same album,
                         // then a cover address that was found online for one of them
                         if key.starts_with("album:") {
+                            let list = self.art_songs(&key);
+                            let songs = || list.iter().map(|&i| &self.library[i]);
                             let n = self.art_tries.entry(key.clone()).or_insert(0);
-                            let songs = || self.library.iter().filter(|t| t.art_key() == key);
                             let next = if *n < 8 { songs().nth(*n) } else { None };
                             if let Some(t) = next {
                                 let _ = self.art_tx.send(ArtJob { key: key.clone(), src: ArtSrc::Audio(t.path.clone()) });
@@ -2582,26 +2802,15 @@ impl App {
                         }
                     }
                     if let Some(i) = img {
-                        if self.art.len() > 400 {
-                            let keep: Vec<String> = self
-                                .art
-                                .keys()
-                                .filter(|k| !k.starts_with("album:") && !k.starts_with("row:"))
-                                .cloned()
-                                .collect();
-                            let old: Vec<String> = self.art.keys().filter(|k| !keep.contains(k)).cloned().collect();
-                            for k in old {
-                                self.art.remove(&k);
-                                self.art_pending.remove(&k);
-                            }
-                        }
                         if key.starts_with("album:") || key.starts_with("pl:") {
                             if let Some(col) = gfx::dominant(&i) {
                                 self.art_color.insert(key.clone(), col);
                             }
                         }
                         let tex = self.ctx.load_texture(&key, i, egui::TextureOptions::LINEAR);
-                        self.art.insert(key, tex);
+                        for k in self.art.insert(key, tex) {
+                            self.art_pending.remove(&k);
+                        }
                     }
                 }
                 Msg::Status(s) => self.say(s),
@@ -2657,19 +2866,22 @@ impl App {
             self.played += dt.min(1.0);
         }
         // two neighbouring songs of the same group are one piece: never crossfade them, always have the next one ready
+        let next = self.queue.peek_next();
         let in_group_next = self.settings.group_seamless && {
             let cur_g = self.queue.current.as_ref().and_then(|t| self.queue.group_id(&t.path));
-            let next_g = self.queue.peek_next().and_then(|t| self.queue.group_id(&t.path));
+            let next_g = next.as_ref().and_then(|t| self.queue.group_id(&t.path));
             cur_g.is_some() && cur_g == next_g
         };
-        let want = if gapless || cf > 0 || in_group_next { self.queue.peek_next().map(|t| t.path) } else { None };
+        let want = next.filter(|_| gapless || cf > 0 || in_group_next);
         let (dur, pos, paused) = (self.duration(), self.position(), self.paused);
+        // a song shorter than the crossfade would be faded out as soon as it starts
+        let cf = cf.min((dur * 500.0) as u32);
         let mut action = 0;
         if let Some(p) = self.player.as_mut() {
             // songs that run straight into each other also lose the silence at the join
             p.set_trim(in_group_next || (gapless && cf == 0));
             match &want {
-                Some(w) => p.preload(w),
+                Some(w) => p.preload(&w.path),
                 None => p.clear_next(),
             }
             let remaining = dur - pos;
@@ -2694,7 +2906,7 @@ impl App {
                     let stat = self.plays.entry(t.path.clone()).or_default();
                     stat.count += 1;
                     stat.last = now_unix() as u64;
-                    config::save("plays.json", &self.plays);
+                    config::save_compact("plays.json", &self.plays);
                 }
             }
         }
@@ -2707,10 +2919,28 @@ impl App {
         }
     }
 
-    pub fn background_tick(&mut self) {
+    /// Returns how long to wait before the next one.
+    pub fn background_tick(&mut self) -> Duration {
         self.poll();
         self.tick();
         self.autosave();
+        // the end of a song has to be noticed right away; with nothing playing there is only the odd message
+        Duration::from_millis(if self.paused { 50 } else { 20 })
+    }
+
+    /// Lets go of pictures that were not drawn for a while (another profile's stickers, a closed page, ...).
+    /// Called at the end of a frame, when everything that is still on the screen has just been drawn.
+    fn drop_unused_pictures(&mut self) {
+        if self.last_cleanup.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.last_cleanup = Instant::now();
+        self.editor_park();
+        let old: Vec<String> = self.anims.iter().filter(|(_, a)| a.used.get().elapsed() > Duration::from_secs(20)).map(|(k, _)| k.clone()).collect();
+        for k in old {
+            self.anims.remove(&k);
+            self.anim_pending.remove(&k);
+        }
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -2787,31 +3017,29 @@ impl App {
         }
         let pointer = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
         let mut songs = Vec::new();
+        let before = self.library.len();
         for f in files {
             if f.to_lowercase().ends_with(".zcfg") {
                 self.import_profile(&f);
-            } else if library::read_one(&f).is_some() {
+            } else if self.by_path.contains_key(&f) {
+                songs.push(f);
+            } else if let Some(mut t) = library::read_one(&f) {
+                t.apply_fix(self.settings.split_artists, &self.settings.artist_keep);
+                self.library.push(t.into());
+                if !self.settings.extra_files.contains(&f) {
+                    self.settings.extra_files.push(f.clone());
+                }
+                self.settings_dirty = true;
                 songs.push(f);
             }
         }
         if songs.is_empty() {
             return;
         }
-        let mut idx = Vec::new();
-        for f in songs {
-            if !self.by_path.contains_key(&f) {
-                if let Some(mut t) = library::read_one(&f) {
-                    t.apply_fix(self.settings.split_artists, &self.settings.artist_keep);
-                    self.library.push(t);
-                    self.settings.extra_files.push(f.clone());
-                    self.settings_dirty = true;
-                    self.rebuild_index();
-                }
-            }
-            if let Some(&i) = self.by_path.get(&f) {
-                idx.push(i);
-            }
+        if self.library.len() > before {
+            self.rebuild_index();
         }
+        let idx: Vec<usize> = songs.iter().filter_map(|f| self.by_path.get(f).copied()).collect();
         let target = pointer
             .and_then(|p| self.playlist_rects.iter().find(|(_, r)| r.contains(p)).map(|(i, _)| *i))
             .or(if let View::Playlist(i) = self.view { Some(i) } else { None });
@@ -2825,6 +3053,9 @@ impl App {
     }
 
     pub fn update_ui(&mut self, ctx: &egui::Context) {
+        self.drawn_at = Instant::now();
+        // whoever sent a message also asked for this frame, so it has to show the result
+        self.poll();
         self.handle_keys(ctx);
         self.handle_drops(ctx);
         self.refresh_views();
@@ -2848,6 +3079,7 @@ impl App {
             self.status.clear();
         }
         self.draw(ctx);
+        self.drop_unused_pictures();
         if !self.paused && self.queue.current.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

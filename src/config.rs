@@ -1,19 +1,39 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
+/// Tests never touch the real settings: each run has a folder of its own.
+#[cfg(test)]
+fn home(kind: &str, _real: Option<PathBuf>) -> PathBuf {
+    std::env::temp_dir().join(format!("sloppify-test-{}", std::process::id())).join(kind)
+}
+
+#[cfg(not(test))]
+fn home(_kind: &str, real: Option<PathBuf>) -> PathBuf {
+    real.unwrap_or_else(|| PathBuf::from(".")).join("sloppify")
+}
+
+// (looked up and created once: these are asked for many times a second)
 pub fn dir() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let d = base.join("sloppify");
-    let _ = std::fs::create_dir_all(&d);
-    d
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = home("config", dirs::config_dir());
+        let _ = std::fs::create_dir_all(&d);
+        d
+    })
+    .clone()
 }
 
 pub fn cache_dir() -> PathBuf {
-    let base = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."));
-    let d = base.join("sloppify");
-    let _ = std::fs::create_dir_all(&d);
-    d
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = home("cache", dirs::cache_dir());
+        let _ = std::fs::create_dir_all(&d);
+        d
+    })
+    .clone()
 }
 
 /// How often one song has been listened to, and when it last was (unix seconds).
@@ -36,18 +56,53 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
     }
 }
 
-pub fn save<T: Serialize>(name: &str, value: &T) {
-    if let Ok(s) = serde_json::to_string_pretty(value) {
-        let tmp = dir().join(format!("{name}.tmp"));
-        if std::fs::write(&tmp, s).is_ok() {
-            // only the user may read these files (they can hold login keys); Windows keeps files per user already
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::fs::rename(tmp, dir().join(name));
+/// The last session. The place in it comes from the small file, unless something (an older version of the app)
+/// wrote the big one after it.
+pub fn load_session() -> Session {
+    let mut s: Session = load("session.json");
+    let written = |name: &str| std::fs::metadata(dir().join(name)).and_then(|m| m.modified()).ok();
+    if let (Some(now), Some(all)) = (written("session_now.json"), written("session.json")) {
+        if now >= all {
+            let n: SessionNow = load("session_now.json");
+            (s.current, s.position, s.pos, s.from_user) = (n.current, n.position, n.pos, n.from_user);
         }
+    }
+    s
+}
+
+/// Settings people may want to look at or edit: written with line breaks.
+pub fn save<T: Serialize>(name: &str, value: &T) {
+    replace_file(name, |out| serde_json::to_writer_pretty(out, value).is_ok());
+}
+
+/// Long lists (songs, the queue, matches): the same, without the spaces and line breaks.
+pub fn save_compact<T: Serialize>(name: &str, value: &T) {
+    replace_file(name, |out| serde_json::to_writer(out, value).is_ok());
+}
+
+/// Written straight to a new file that then takes the old one's place, so neither the whole text has to fit
+/// in memory nor can a crash halfway leave a broken file behind.
+fn replace_file(name: &str, write: impl FnOnce(&mut dyn Write) -> bool) {
+    let tmp = dir().join(format!("{name}.tmp"));
+    let file = std::fs::File::create(&tmp).or_else(|_| {
+        // the folder may have been deleted while the app was running
+        std::fs::create_dir_all(dir())?;
+        std::fs::File::create(&tmp)
+    });
+    let Ok(file) = file else { return };
+    // only the user may read these files (they can hold login keys); Windows keeps files per user already
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let ok = write(&mut out) && out.flush().is_ok();
+    drop(out);
+    if ok {
+        let _ = std::fs::rename(tmp, dir().join(name));
+    } else {
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
@@ -118,6 +173,10 @@ pub struct Settings {
     pub active_profile: String,
     pub app_name: String,
     pub app_icon: String,
+    /// the github repository updates come from (owner/name)
+    pub update_repo: String,
+    /// look for an update at every start
+    pub update_check: bool,
 }
 
 impl Settings {
@@ -182,6 +241,8 @@ impl Default for Settings {
             active_profile: "default".into(),
             app_name: "sloppify".into(),
             app_icon: String::new(),
+            update_repo: crate::update::ORIGINAL.into(),
+            update_check: false,
         }
     }
 }
@@ -702,6 +763,17 @@ pub struct Session {
     pub pos: Option<usize>,
     pub user: Vec<String>,
     pub shuffle: bool,
+    pub from_user: bool,
+}
+
+/// The part of the session that moves all the time (session_now.json). It is written every few seconds, the
+/// queue itself only when it changes.
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct SessionNow {
+    pub current: String,
+    pub position: f32,
+    pub pos: Option<usize>,
     pub from_user: bool,
 }
 

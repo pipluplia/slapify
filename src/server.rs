@@ -1,7 +1,7 @@
 //! Optional song server: shares the library over http so another copy of the app can list and play it.
 //! Everything needs the password (`Authorization: Bearer <password>` or `?key=<password>`).
 //! Only files that are in the library can be requested, by an opaque id, never by path.
-use crate::library::Track;
+use crate::library::Song;
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -10,11 +10,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// what a song is called to the outside: the md5 of its path
+type Id = [u8; 16];
+
 /// what the server shares; the app refreshes it whenever the library changes
 #[derive(Default)]
 pub struct Shared {
-    pub tracks: Vec<Track>,
-    ids: HashMap<String, String>,
+    tracks: Vec<(Id, Song)>,
+    /// where a song is in `tracks`
+    places: HashMap<Id, usize>,
     /// playlists offered to other devices (empty when the host does not share them)
     pub lists: Vec<SharedList>,
 }
@@ -28,10 +32,38 @@ pub struct SharedList {
 }
 
 impl Shared {
-    pub fn set(&mut self, tracks: &[Track], skip_prefix: &str) {
-        self.tracks = tracks.iter().filter(|t| t.path.starts_with(skip_prefix) == false).cloned().collect();
-        self.ids = self.tracks.iter().map(|t| (id_of(&t.path), t.path.clone())).collect();
+    pub fn set(&mut self, tracks: &[Song], skip_prefix: &str) {
+        self.tracks = tracks.iter().filter(|t| !t.path.starts_with(skip_prefix)).map(|t| (md5::compute(&t.path).0, t.clone())).collect();
+        self.places = self.tracks.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
     }
+
+    /// the file behind an id from a request
+    fn file(&self, id: &str) -> Option<String> {
+        // (anything that is not hex is no id; `from_str_radix` would also take a plus sign)
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let id = u128::from_str_radix(id, 16).ok()?.to_be_bytes();
+        self.places.get(&id).map(|&i| self.tracks[i].1.path.clone())
+    }
+}
+
+fn file_of(shared: &Mutex<Shared>, id: &str) -> Option<String> {
+    shared.lock().ok()?.file(id)
+}
+
+/// a song in `/api/library`
+#[derive(serde::Serialize)]
+struct Entry<'a> {
+    id: String,
+    title: &'a str,
+    artist: &'a str,
+    album: &'a str,
+    album_artist: &'a str,
+    track_no: u32,
+    year: u32,
+    duration: u32,
+    ext: &'a str,
 }
 
 /// this computer's address on the local network (nothing is sent: connecting a udp socket only picks a route)
@@ -46,19 +78,54 @@ pub fn local_ip() -> Option<String> {
     }
 }
 
-pub fn id_of(path: &str) -> String {
-    format!("{:x}", md5::compute(path.as_bytes()))
-}
-
 pub struct Server {
     stop: Arc<AtomicBool>,
     pub port: u16,
+    listening: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // The thread sits waiting for a connection: one wakes it up. Afterwards the port is free again, so
+        // that a restart on the same port works.
+        let here = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+        if TcpStream::connect_timeout(&here, Duration::from_millis(500)).is_ok() {
+            if let Some(t) = self.listening.take() {
+                let _ = t.join();
+            }
+        }
     }
+}
+
+/// one connection being served; also counted down when serving it goes wrong badly
+struct Busy(Arc<AtomicUsize>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `%41` and the like in an address
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |k: usize| b.get(k).and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(x), Some(y)) => {
+                out.push((x * 16 + y) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn start(port: u16, password: String, shared: Arc<Mutex<Shared>>) -> Result<Server, String> {
@@ -66,28 +133,33 @@ pub fn start(port: u16, password: String, shared: Arc<Mutex<Shared>>) -> Result<
         return Err("set a server password first".into());
     }
     let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("cannot start the server on port {port}: {e}"))?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    // (0 lets the system pick a free one)
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    // spaces around a header are not part of it, so they cannot be part of the password either
+    let password = password.trim().to_string();
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, active) = (stop.clone(), Arc::new(AtomicUsize::new(0)));
-    std::thread::spawn(move || {
-        while !stop2.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((s, _)) => {
-                    if active.load(Ordering::Relaxed) >= 16 {
-                        continue;
-                    }
-                    active.fetch_add(1, Ordering::Relaxed);
-                    let (pw, sh, act) = (password.clone(), shared.clone(), active.clone());
-                    std::thread::spawn(move || {
-                        let _ = handle(s, &pw, &sh);
-                        act.fetch_sub(1, Ordering::Relaxed);
-                    });
+    let listening = std::thread::spawn(move || loop {
+        let got = listener.accept();
+        if stop2.load(Ordering::Relaxed) {
+            return;
+        }
+        match got {
+            Ok((s, _)) => {
+                if active.load(Ordering::Relaxed) >= 16 {
+                    continue;
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(120)),
+                active.fetch_add(1, Ordering::Relaxed);
+                let (pw, sh, busy) = (password.clone(), shared.clone(), Busy(active.clone()));
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _busy = busy;
+                    let _ = handle(s, &pw, &sh);
+                });
             }
+            Err(_) => std::thread::sleep(Duration::from_millis(120)),
         }
     });
-    Ok(Server { stop, port })
+    Ok(Server { stop, port, listening: Some(listening) })
 }
 
 fn mime(path: &str) -> &'static str {
@@ -137,27 +209,28 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
         .get("authorization")
         .and_then(|a| a.strip_prefix("Bearer "))
         .map(|s| s.to_string())
-        .or_else(|| query.split('&').find_map(|kv| kv.strip_prefix("key=").map(|v| v.replace("%20", " "))))
+        .or_else(|| query.split('&').find_map(|kv| kv.strip_prefix("key=").map(percent_decode)))
         .unwrap_or_default();
-    if !same(&given, password) {
+    if !same(given.trim(), password) {
         return reply(&mut s, "401 Unauthorized", "text/plain", b"wrong password");
     }
     if path == "/api/library" {
-        let list: Vec<_> = shared
-            .lock()
-            .map(|sh| {
-                sh.tracks
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "id": id_of(&t.path), "title": t.title, "artist": if t.artist_raw.is_empty() { &t.artist } else { &t.artist_raw }, "album": t.album,
-                            "album_artist": t.album_artist, "track_no": t.track_no, "year": t.year, "duration": t.duration,
-                            "ext": t.path.rsplit('.').next().unwrap_or("mp3"),
-                        })
-                    })
-                    .collect()
+        // (the songs are shared, so this only holds up the app for a moment)
+        let songs = shared.lock().map(|sh| sh.tracks.clone()).unwrap_or_default();
+        let list: Vec<Entry> = songs
+            .iter()
+            .map(|(id, t)| Entry {
+                id: format!("{:x}", md5::Digest(*id)),
+                title: &t.title,
+                artist: if t.artist_raw.is_empty() { &t.artist } else { &t.artist_raw },
+                album: &t.album,
+                album_artist: &t.album_artist,
+                track_no: t.track_no,
+                year: t.year,
+                duration: t.duration,
+                ext: t.path.rsplit('.').next().unwrap_or("mp3"),
             })
-            .unwrap_or_default();
+            .collect();
         return reply(&mut s, "200 OK", "application/json", serde_json::to_string(&list).unwrap_or_default().as_bytes());
     }
     if path == "/api/playlists" {
@@ -168,7 +241,7 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
                     .iter()
                     .map(|l| {
                         // only songs that are shared are named, never their paths
-                        let songs: Vec<String> = l.tracks.iter().map(|p| id_of(p)).filter(|i| sh.ids.contains_key(i)).collect();
+                        let songs: Vec<String> = l.tracks.iter().map(|p| md5::compute(p)).filter(|i| sh.places.contains_key(&i.0)).map(|i| format!("{i:x}")).collect();
                         json!({ "name": l.name, "image": !l.image.is_empty(), "songs": songs })
                     })
                     .collect()
@@ -184,14 +257,14 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
         };
     }
     if let Some(id) = path.strip_prefix("/api/lyrics/") {
-        let file = shared.lock().ok().and_then(|sh| sh.ids.get(id).cloned());
+        let file = file_of(shared, id);
         return match file.and_then(|f| crate::lyrics::local(&f)) {
             Some((ext, text)) => reply(&mut s, "200 OK", "application/json", json!({ "ext": ext, "text": text }).to_string().as_bytes()),
             None => reply(&mut s, "404 Not Found", "text/plain", b"no lyrics"),
         };
     }
     if let Some(id) = path.strip_prefix("/api/cover/") {
-        let file = shared.lock().ok().and_then(|sh| sh.ids.get(id).cloned());
+        let file = file_of(shared, id);
         let jpg = file.and_then(|f| crate::library::load_cover(&f, 640)).and_then(|(size, rgba)| {
             let img = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, rgba)?;
             let mut out = std::io::Cursor::new(Vec::new());
@@ -204,7 +277,7 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
         };
     }
     if let Some(id) = path.strip_prefix("/api/stream/") {
-        let file = shared.lock().ok().and_then(|sh| sh.ids.get(id).cloned());
+        let file = file_of(shared, id);
         let Some(file) = file else { return reply(&mut s, "404 Not Found", "text/plain", b"no such song") };
         let mut f = match std::fs::File::open(&file) {
             Ok(f) => f,
@@ -231,8 +304,9 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
         let status = if partial { "206 Partial Content" } else { "200 OK" };
         write!(
             s,
-            "HTTP/1.1 {status}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {n}\r\nContent-Range: bytes {a}-{b}/{len}\r\nConnection: close\r\n\r\n",
-            mime(&file)
+            "HTTP/1.1 {status}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {n}\r\n{}Connection: close\r\n\r\n",
+            mime(&file),
+            if partial { format!("Content-Range: bytes {a}-{b}/{len}\r\n") } else { String::new() }
         )?;
         f.seek(SeekFrom::Start(a))?;
         std::io::copy(&mut f.take(n), &mut s)?;
@@ -253,8 +327,68 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_stable() {
-        assert_eq!(id_of("/a/b.mp3"), id_of("/a/b.mp3"));
-        assert_ne!(id_of("/a/b.mp3"), id_of("/a/c.mp3"));
+    fn passwords_in_addresses_are_decoded() {
+        assert_eq!(percent_decode("a%20b%26c%C3%A9+%"), "a b&cé+%");
+        assert_eq!(percent_decode("100%zz"), "100%zz");
+    }
+
+    fn get(port: u16, path: &str, headers: &[(&str, &str)]) -> Result<ureq::Response, u16> {
+        let mut r = ureq::get(&format!("http://127.0.0.1:{port}{path}"));
+        for (k, v) in headers {
+            r = r.set(k, v);
+        }
+        r.call().map_err(|e| match e {
+            ureq::Error::Status(c, _) => c,
+            e => panic!("{e}"),
+        })
+    }
+
+    #[test]
+    fn serves_the_library_and_only_that() {
+        let file = std::env::temp_dir().join(format!("sloppify-server-{}.mp3", std::process::id()));
+        // large enough that it does not fit into the network buffers
+        let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &body).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let song = |path: &str| Song::new(crate::library::Track { path: path.into(), title: "T".into(), ..Default::default() });
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        shared.lock().unwrap().set(&[song(&path), song("/cache/other.mp3")], "/cache/");
+        shared.lock().unwrap().lists = vec![SharedList { name: "mix".into(), image: String::new(), tracks: vec![path.clone(), "/cache/other.mp3".into()] }];
+        let mut srv = start(0, " p&ss wörd ".into(), shared.clone()).unwrap();
+        let port = srv.port;
+
+        assert_eq!(get(port, "/api/library", &[]).unwrap_err(), 401);
+        assert_eq!(get(port, "/api/library?key=nope", &[]).unwrap_err(), 401);
+        let key = "?key=p%26ss%20w%C3%B6rd";
+        let list: serde_json::Value = serde_json::from_reader(get(port, &format!("/api/library{key}"), &[]).unwrap().into_reader()).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1, "cached copies of other people's songs are not passed on");
+        let id = list[0]["id"].as_str().unwrap().to_string();
+        assert_eq!((id.as_str(), list[0]["ext"].as_str()), (format!("{:x}", md5::compute(&path)).as_str(), Some("mp3")));
+        let lists: serde_json::Value = serde_json::from_reader(get(port, &format!("/api/playlists{key}"), &[]).unwrap().into_reader()).unwrap();
+        assert_eq!(lists[0]["songs"], json!([id]));
+
+        let read = |r: ureq::Response| {
+            let mut v = Vec::new();
+            r.into_reader().read_to_end(&mut v).unwrap();
+            v
+        };
+        let whole = get(port, &format!("/api/stream/{id}{key}"), &[]).unwrap();
+        assert_eq!((whole.status(), whole.header("content-range")), (200, None));
+        assert!(read(whole) == body);
+        let part = get(port, &format!("/api/stream/{id}{key}"), &[("range", "bytes=2999990-")]).unwrap();
+        assert_eq!((part.status(), part.header("content-range")), (206, Some("bytes 2999990-2999999/3000000")));
+        assert!(read(part) == body[2999990..]);
+        for bad in ["/api/stream/../../secret", "/api/stream/+0000000000000000000000000000000", "/api/cover/zz", "/nope"] {
+            assert_eq!(get(port, &format!("{bad}{key}"), &[]).unwrap_err(), 404, "{bad}");
+        }
+
+        // turning it off and on again gets the same port back
+        for _ in 0..5 {
+            drop(srv);
+            srv = start(port, "other".into(), shared.clone()).expect("the port is free again");
+            assert!(get(port, "/api/library?key=other", &[]).is_ok());
+        }
+        drop(srv);
+        let _ = std::fs::remove_file(&file);
     }
 }

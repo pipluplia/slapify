@@ -11,6 +11,10 @@ use std::sync::Arc;
 pub struct EditorState {
     pub path: String,
     pub clip: Option<Arc<Clip>>,
+    /// the song was let go of while the editor was closed (the edits are still here)
+    pub parked: bool,
+    /// the drawn waveform, and what it was drawn for: (clip, first frame, last frame, width)
+    wave: ((usize, usize, usize, usize), Vec<(f32, f32)>),
     /// the part of the song the waveform shows: (first second, length); length 0 = all of it
     pub view: (f32, f32),
     pub edit: Edit,
@@ -29,6 +33,8 @@ impl Default for EditorState {
         Self {
             path: String::new(),
             clip: None,
+            parked: false,
+            wave: Default::default(),
             view: (0.0, 0.0),
             edit: Edit::default(),
             loading: false,
@@ -172,14 +178,15 @@ impl App {
         }
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let push = |s: String| {
+            fn add(log: &std::sync::Mutex<Vec<String>>, s: String) {
                 if let Ok(mut l) = log.lock() {
                     l.push(s);
                     if l.len() > 400 {
                         l.drain(..100);
                     }
                 }
-            };
+            }
+            let push = |s: String| add(&log, s);
             let mut cmd = crate::sys::ytdlp();
             cmd.current_dir(&folder)
                 .args(["-x", "--audio-format", fmt, "--audio-quality", "0", "--embed-metadata", "--embed-thumbnail", "--newline", "--no-colors"])
@@ -204,9 +211,7 @@ impl App {
                         let log = log.clone();
                         std::thread::spawn(move || {
                             for line in BufReader::new(e).lines().map_while(Result::ok) {
-                                if let Ok(mut l) = log.lock() {
-                                    l.push(line);
-                                }
+                                add(&log, line);
                             }
                         })
                     });
@@ -229,10 +234,12 @@ impl App {
                 push(crate::ytmeta::tidy(f));
                 ctx.request_repaint();
             }
+            // (of a playlist, some songs can work while others do not)
+            let got = ok || !files.is_empty();
             push(if ok { "done, the songs were added to your library".into() } else { "finished with errors".into() });
             running.store(false, Ordering::Relaxed);
             run(&tx, &ctx, move |a| {
-                if ok {
+                if got {
                     a.rescan();
                 }
             });
@@ -244,10 +251,27 @@ impl App {
     fn editor_load(&mut self, path: String) {
         self.editor_stop();
         let ed = &mut self.tools.ed;
-        ed.path = path.clone();
-        ed.clip = None;
+        ed.path = path;
         ed.view = (0.0, 0.0);
         ed.edit = Edit::default();
+        self.editor_read();
+    }
+
+    /// A decoded song takes about 20 MB per minute of stereo: it is not kept while the editor is not showing.
+    pub fn editor_park(&mut self) {
+        let showing = self.view == crate::app::View::Tools && self.tools.tool == 2;
+        let ed = &mut self.tools.ed;
+        if !showing && !ed.busy && ed.clip.is_some() && !ed.previewing.load(Ordering::Relaxed) {
+            ed.clip = None;
+            ed.parked = true;
+        }
+    }
+
+    fn editor_read(&mut self) {
+        let ed = &mut self.tools.ed;
+        let path = ed.path.clone();
+        ed.clip = None;
+        ed.parked = false;
         ed.loading = true;
         ed.msg = "reading the song...".into();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -374,7 +398,7 @@ impl App {
             let hits: Vec<(String, String)> = self
                 .library
                 .iter()
-                .filter(|t| format!("{} {}", t.title, t.artist).to_lowercase().contains(&q))
+                .filter(|t| t.hay.contains(&q))
                 .take(6)
                 .map(|t| (format!("{} - {}", t.artist, t.title), t.path.clone()))
                 .collect();
@@ -390,6 +414,9 @@ impl App {
         }
         if !self.tools.ed.msg.is_empty() {
             ui.label(RichText::new(&self.tools.ed.msg).color(muted));
+        }
+        if self.tools.ed.parked {
+            self.editor_read();
         }
         let Some(clip) = self.tools.ed.clip.clone() else {
             if self.tools.ed.loading {
@@ -434,8 +461,14 @@ impl App {
         painter.rect_filled(rect, 6.0, surface);
         let mid = rect.center().y;
         let frame_at = |t: f32| (t * clip.rate as f32) as usize;
-        let columns = audiofx::waveform_range(&clip, frame_at(from), frame_at(from + span), rect.width() as usize);
-        for (x, (lo, hi)) in columns.into_iter().enumerate() {
+        // (going through every sample of the song is too much work to do again for each frame)
+        let shown = (Arc::as_ptr(&clip) as usize, frame_at(from), frame_at(from + span), rect.width() as usize);
+        let (drawn, columns) = &mut self.tools.ed.wave;
+        if *drawn != shown {
+            *columns = audiofx::waveform_range(&clip, shown.1, shown.2, shown.3);
+            *drawn = shown;
+        }
+        for (x, &(lo, hi)) in columns.iter().enumerate() {
             let xx = rect.left() + x as f32;
             painter.line_segment(
                 [egui::pos2(xx, mid - hi.min(1.0) * 52.0), egui::pos2(xx, mid - lo.max(-1.0) * 52.0 + 1.0)],

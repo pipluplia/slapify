@@ -45,7 +45,11 @@ This installs the build tools, Rust, ffmpeg and yt-dlp, then builds and installs
 
 ## Profiles
 
-Settings > appearance profiles. Press **customize the interface** (or the pencil in the top bar) to enter edit mode, then click any element to change it. Export a profile as a `.zcfg` file, which bundles all its assets, so whoever you send it to doesn't have to download anything else.
+Settings > appearance profiles. Press **customize** (or the pencil in the top bar) to open the editor, then pick a page or click anything in the app to change it. Changed sliders get a button that brings back the default, and ctrl + Z / ctrl + shift + Z undo and redo. Export a profile as a `.zcfg` file, which bundles all its assets, so whoever you send it to doesn't have to download anything else.
+
+## Updates
+
+Settings > updates checks for new releases and installs them. They come from the original repository unless you pick one of its forks, or type in another repository. An update replaces the app with a program from that repository, so only choose one you trust.
 
 ## Self-hosting
 
@@ -77,7 +81,7 @@ Go to settings > server, tick **host my songs**, and set a port and password. If
 
 ### Connecting
 
-On the other device, go to **settings > server > remote songs**, enter the address and password, and press connect. The songs appear in your library and cache when played. Right-click a song to download it locally.
+On the other device, go to **settings > server > remote songs**, enter the address and password, and press connect. The songs appear in your library and cache when played, and all album covers are downloaded right away. Right-click a song to download it locally.
 
 Connecting from outside your home network (a friend, or you away from home) needs port forwarding for that port on the host's router, and you connect with the host's public IP. If a device on your own network can't connect, check that both are on the same network and that the host's firewall allows the port.
 
@@ -106,4 +110,5 @@ Secrets (like your last.fm session) are stored as plain JSON with restricted per
 - Lyrics: [LRCLIB](https://lrclib.net) and [boidu's lyrics API](https://lyrics-api.boidu.dev)
 - Scrobbling and track info: [Last.fm](https://www.last.fm)
 - Default font: [Montserrat](https://github.com/JulietaUla/Montserrat) (SIL Open Font License)
+- Icons: [Lucide](https://lucide.dev) (ISC License, see `assets/lucide-license.txt`)
 - Built with [Rust](https://www.rust-lang.org), [egui / eframe](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio) and [Symphonia](https://github.com/pdeljanov/Symphonia), [lofty](https://github.com/Serial-ATA/lofty-rs), [souvlaki](https://github.com/Sinono3/souvlaki)

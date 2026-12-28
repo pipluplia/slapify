@@ -162,7 +162,7 @@ struct SettingsView: View {
             }
             if show("song server address password connect") {
                 Section("song server") {
-                    TextField("address, like 192.168.1.20:7878", text: $library.server)
+                    TextField("address, like 192.168.1.20:8765", text: $library.server)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     SecureField("password", text: $library.password)
                     Button("connect") {

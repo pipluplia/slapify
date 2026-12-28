@@ -3,6 +3,13 @@ import AVFoundation
 import MediaPlayer
 import SwiftUI
 
+/// Where the song is. It moves ten times a second, so it is kept apart from the player: only the views that
+/// show it are drawn again each time, not every screen that uses the player.
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var time: Double = 0
+}
+
 @MainActor
 final class Player: ObservableObject {
     let library: Library
@@ -13,7 +20,11 @@ final class Player: ObservableObject {
     @Published var history: [Track] = []
     @Published var playing = false
     @Published var loading = false
-    @Published var time: Double = 0
+    let clock = PlaybackClock()
+    var time: Double {
+        get { clock.time }
+        set { clock.time = newValue }
+    }
     @Published var duration: Double = 0
     @Published var cover: UIImage?
     @Published var coverColor: Color?

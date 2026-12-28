@@ -67,18 +67,19 @@ pub fn system_font() -> Option<PathBuf> {
 
 /// System fonts that cover Japanese, Korean and Chinese (up to three files), used for characters the chosen font lacks.
 pub fn fallback_fonts() -> Vec<PathBuf> {
-    let mut cands: Vec<PathBuf> = Vec::new();
+    // each entry lists fonts that do the same job, best first: one of them is enough
+    let mut cands: Vec<Vec<PathBuf>> = Vec::new();
     #[cfg(windows)]
     {
         let win = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        for f in ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf"] {
-            cands.push(win.join("Fonts").join(f));
+        for same in [&["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"][..], &["malgun.ttf", "gulim.ttc"], &["msyh.ttc", "simsun.ttc"]] {
+            cands.push(same.iter().map(|f| win.join("Fonts").join(f)).collect());
         }
     }
     #[cfg(target_os = "macos")]
     {
-        for f in ["Hiragino Sans GB.ttc", "PingFang.ttc", "AppleSDGothicNeo.ttc", "STHeiti Light.ttc", "AppleGothic.ttf"] {
-            cands.push(PathBuf::from("/System/Library/Fonts").join(f));
+        for same in [&["Hiragino Sans GB.ttc"][..], &["AppleSDGothicNeo.ttc", "AppleGothic.ttf"], &["PingFang.ttc", "STHeiti Light.ttc"]] {
+            cands.push(same.iter().map(|f| PathBuf::from("/System/Library/Fonts").join(f)).collect());
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -87,7 +88,7 @@ pub fn fallback_fonts() -> Vec<PathBuf> {
             if let Ok(o) = std::process::Command::new("fc-match").args(["-f", "%{file}", &format!("sans:lang={lang}")]).output() {
                 let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
                 if !p.is_empty() {
-                    cands.push(PathBuf::from(p));
+                    cands.push(vec![PathBuf::from(p)]);
                 }
             }
         }
@@ -98,13 +99,15 @@ pub fn fallback_fonts() -> Vec<PathBuf> {
             "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
             "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
         ] {
-            cands.push(PathBuf::from(f));
+            cands.push(vec![PathBuf::from(f)]);
         }
     }
     let mut out: Vec<PathBuf> = Vec::new();
-    for p in cands {
-        if p.is_file() && !out.contains(&p) {
-            out.push(p);
+    for same in cands {
+        if let Some(p) = same.into_iter().find(|p| p.is_file()) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
         }
         if out.len() == 3 {
             break;

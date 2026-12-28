@@ -142,12 +142,8 @@ struct MiniPlayer: View {
         .padding(8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: theme.rounding + 6))
         .overlay(alignment: .bottomLeading) {
-            GeometryReader { g in
-                Capsule().fill(player.coverColor ?? theme.accent)
-                    .frame(width: g.size.width * min(player.time / max(player.duration, 1), 1), height: 2)
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-            }
-            .padding(.horizontal, 10)
+            ProgressLine(clock: player.clock, duration: player.duration, color: player.coverColor ?? theme.accent)
+                .padding(.horizontal, 10)
         }
         .padding(.horizontal, 8)
         .offset(x: slide)
@@ -176,6 +172,21 @@ struct MiniPlayer: View {
     }
 }
 
+/// the thin line under the small player
+private struct ProgressLine: View {
+    @ObservedObject var clock: PlaybackClock
+    let duration: Double
+    let color: Color
+
+    var body: some View {
+        GeometryReader { g in
+            Capsule().fill(color)
+                .frame(width: g.size.width * min(clock.time / max(duration, 1), 1), height: 2)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+        }
+    }
+}
+
 struct CoverImage: View {
     @EnvironmentObject var theme: Theme
     let image: UIImage?
@@ -201,7 +212,7 @@ struct TrackCover: View {
     var side: CGFloat = 48
     @State var image: UIImage? // not private: the init is used from other files
     var body: some View {
-        CoverImage(image: image, side: side).task(id: track.id) { image = await library.cover(track) }
+        CoverImage(image: image, side: side).task(id: track.id) { image = await library.cover(track, side: side <= 64 ? 200 : 900) }
     }
 }
 
@@ -486,7 +497,7 @@ struct AlbumTile: View {
             Text(name).font(theme.font(14, .semibold)).lineLimit(1)
             Text(artist).font(theme.font(12)).foregroundStyle(theme.muted).lineLimit(1)
         }
-        .task(id: track.id) { image = await library.cover(track) }
+        .task(id: track.id) { image = await library.cover(track, side: 540) }
     }
 }
 

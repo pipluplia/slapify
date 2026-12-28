@@ -1,7 +1,7 @@
 use super::dock::{Arrangement, DockTo};
 use super::thumb;
 use crate::app::{fmt_time, Act, App, ArtJob, DragRows, PanelDrag, QDrag, Region, RightTab};
-use crate::library::Track;
+use crate::library::Song;
 use crate::playlists::Playlists;
 use crate::queue::Queue;
 use crate::lyrics::Line;
@@ -56,7 +56,7 @@ struct QCtx<'a> {
     art_color: &'a HashMap<String, [u8; 3]>,
     dynamic: bool,
     accent: Color32,
-    art: &'a HashMap<String, egui::TextureHandle>,
+    art: &'a crate::gfx::ArtCache,
     pending: &'a mut HashSet<String>,
     tx: &'a Sender<ArtJob>,
     queue: &'a Queue,
@@ -90,7 +90,7 @@ struct QOut {
 }
 
 /// The songs next to `i` that belong to the same group, as (start, count).
-fn group_run(list: &[&Track], i: usize, q: &Queue) -> (usize, usize) {
+fn group_run(list: &[&Song], i: usize, q: &Queue) -> (usize, usize) {
     let Some(g) = q.group_id(&list[i].path) else { return (i, 1) };
     let mut a = i;
     while a > 0 && q.group_id(&list[a - 1].path) == Some(g) {
@@ -103,7 +103,7 @@ fn group_run(list: &[&Track], i: usize, q: &Queue) -> (usize, usize) {
     (a, b - a + 1)
 }
 
-fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: usize, out: &mut QOut) {
+fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Song], user: bool, i: usize, out: &mut QOut) {
     let t = list[i];
     let row_h = q.cover.max(24.0) + 8.0;
     // stay clear of the (floating) scroll bar so the buttons at the right edge can be clicked
@@ -111,6 +111,10 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
     let (rect, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
     out.slots.push((user, i, rect));
     let id = ui.id().with(("qrow", user, i));
+    // rows that are scrolled away only take up their room (one that is being dragged stays alive)
+    if !ui.is_rect_visible(rect) && !ui.ctx().is_being_dragged(id) {
+        return;
+    }
     // a press only turns into a drag once the pointer actually moves
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     let ctx = ui.ctx().clone();
@@ -146,13 +150,7 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
     if hovered {
         let x_rect = Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), vec2(22.0, 22.0));
         let xr = ui.interact(x_rect, id.with("remove"), Sense::click());
-        ui.painter().text(
-            x_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "×",
-            FontId::proportional(18.0),
-            if xr.hovered() { q.text } else { q.muted },
-        );
+        super::icons::paint_plain(ui.painter(), "close", x_rect.center(), 7.0, if xr.hovered() { q.text } else { q.muted });
         if xr.on_hover_text("remove from queue").clicked() {
             out.remove = Some((user, i));
             return;
@@ -957,8 +955,8 @@ impl App {
         let mut out = QOut::default();
         let mut zone_rect: Option<Rect> = None;
         let mut clear_user = false;
-        let user_list: Vec<&Track> = self.queue.user.iter().collect();
-        let up_list: Vec<&Track> = self.queue.upcoming().iter().take(200).collect();
+        let user_list: Vec<&Song> = self.queue.user.iter().collect();
+        let up_list: Vec<&Song> = self.queue.upcoming().iter().take(200).collect();
 
         egui::ScrollArea::vertical().id_salt("queue_scroll").show(ui, |ui| {
             // text in the queue must not be selectable: pressing on it should start a drag

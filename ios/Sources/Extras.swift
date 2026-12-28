@@ -93,7 +93,7 @@ struct LyricMakerView: View {
                         .listStyle(.plain)
                         .onChange(of: times.count) { _, n in withAnimation { proxy.scrollTo(n, anchor: .center) } }
                     }
-                    Scrubber(accent: theme.accent)
+                    Scrubber(clock: player.clock, accent: theme.accent)
                     HStack(spacing: 24) {
                         Button("undo") {
                             if let last = times.popLast() { player.seek(max(last - 3, 0)) }
