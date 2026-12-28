@@ -15,7 +15,7 @@ pub(super) fn normalize_cover(bytes: &[u8]) -> Option<Vec<u8>> {
 
 impl App {
     pub fn open_meta_win(&mut self, idx: &[usize]) {
-        let tracks: Vec<&Track> = idx.iter().filter_map(|&i| self.library.get(i)).collect();
+        let tracks: Vec<&library::Song> = idx.iter().filter_map(|&i| self.library.get(i)).collect();
         if tracks.is_empty() {
             return;
         }
@@ -216,13 +216,13 @@ impl App {
                     if frames.is_empty() || !a.meta_win.as_ref().map(|w| w.paths[0] == key2).unwrap_or(false) {
                         return;
                     }
-                    let n = frames.len();
+                    let delays = vec![0.1; frames.len()];
                     let tex: Vec<egui::TextureHandle> = frames
                         .into_iter()
                         .enumerate()
                         .map(|(i, img)| a.ctx.load_texture(format!("animcover_prev:{i}"), img, egui::TextureOptions::LINEAR))
                         .collect();
-                    let anim = crate::gfx::Anim { frames: tex, delays: vec![0.1; n], total: 0.1 * n as f32, size: [120, 120] };
+                    let anim = crate::gfx::Anim::from_frames(tex, delays, [120, 120]);
                     if let Some(w) = a.meta_win.as_mut() {
                         w.anim = Some(crate::app::AnimPreview { file: f.file, anim });
                     }
@@ -300,7 +300,9 @@ impl App {
         if w.anim.is_none() {
             return;
         }
-        let id = crate::animcover::album_id(&w.fields[1], &w.fields[2]);
+        // (the player looks it up under the artist as it is shown, which is not always how the tag spells it)
+        let artist = library::fix_artist(&w.fields[1], self.settings.split_artists, &self.settings.artist_keep);
+        let id = crate::animcover::album_id(&artist, &w.fields[2]);
         self.settings.anim_pref.insert(id, animated);
         self.settings_dirty = true;
     }
@@ -337,8 +339,8 @@ impl App {
             artist: ch(1),
             album: ch(2),
             album_artist: ch(3),
-            track: if single { ch(4).map(|s| s.parse().unwrap_or(0)) } else { None },
-            year: ch(5).map(|s| s.parse().unwrap_or(0)),
+            track: if single { ch(4).map(|s| library::leading_number(&s)) } else { None },
+            year: ch(5).map(|s| library::leading_number(&s)),
             cover: w.cover.clone(),
         };
         let paths = w.paths.clone();
@@ -351,17 +353,20 @@ impl App {
                     errs.push(format!("{}: {e}", std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
                 }
             }
+            let songs: Vec<Track> = paths.iter().filter_map(|p| library::read_one(p)).collect();
             run(&tx, &ctx, move |a| {
-                for p in &paths {
-                    if let Some(mut t) = library::read_one(p) {
-                        t.apply_fix(a.settings.split_artists, &a.settings.artist_keep);
-                        if let Some(i) = a.by_path.get(p).copied() {
-                            a.library[i] = t;
-                        }
+                for mut t in songs {
+                    t.apply_fix(a.settings.split_artists, &a.settings.artist_keep);
+                    if let Some(i) = a.by_path.get(&t.path).copied() {
+                        a.library[i] = t.into();
                     }
                 }
                 a.rebuild_index();
-                config::save("library.json", &a.library);
+                config::save_compact("library.json", &a.library);
+                if a.scanning {
+                    // the scan may have read these files before they were changed
+                    a.rescan();
+                }
                 let keys: Vec<String> = a.art.keys().filter(|k| k.starts_with("album:")).cloned().collect();
                 for k in keys {
                     a.art.remove(&k);

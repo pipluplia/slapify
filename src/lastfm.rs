@@ -162,7 +162,18 @@ fn track_info_api(key: &str, artist: &str, title: &str) -> Option<Match> {
     })
 }
 
-const PLACEHOLDER: &str = "2a96cbd8b46e442fc41c2b86b821562f";
+/// last.fm's pictures for "there is no cover" (an older and a newer one)
+const PLACEHOLDERS: [&str; 2] = ["2a96cbd8b46e442fc41c2b86b821562f", "4128a6eb29f94943c9d206c08e625904"];
+
+/// whether an address is last.fm's stand-in for a missing cover
+pub fn is_star(u: &str) -> bool {
+    PLACEHOLDERS.iter().any(|p| u.contains(p))
+}
+
+/// whether an address is the picture of an album, not a stand-in or somebody's profile picture
+pub fn real_cover(u: &str) -> bool {
+    u.starts_with("http") && !is_star(u) && !u.contains("/avatar") && !u.contains("default_") && !u.contains("/static/images/")
+}
 
 pub fn best_image(v: &Value) -> String {
     v.as_array()
@@ -170,7 +181,7 @@ pub fn best_image(v: &Value) -> String {
             a.iter()
                 .rev()
                 .filter_map(|i| i["#text"].as_str())
-                .find(|u| u.starts_with("http") && !u.contains(PLACEHOLDER))
+                .find(|u| u.starts_with("http") && !is_star(u))
         })
         .unwrap_or("")
         .to_string()
@@ -363,7 +374,8 @@ pub fn search(key: &str, artist: &str, title: &str) -> Vec<Match> {
     if found.is_empty() { crate::lfmweb::search(artist, title) } else { found }
 }
 
-fn norm(s: &str) -> String {
+/// only the letters and digits, in lower case: for comparing names
+pub fn norm(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
@@ -433,6 +445,19 @@ fn from_filename(path: &str) -> Option<(String, String)> {
     Some((a.trim().to_string(), clean(t, true)))
 }
 
+/// "Daft Punk - Digital Love" by Daft Punk is called "Digital Love"
+fn without_artist<'a>(title: &'a str, artist: &str) -> &'a str {
+    match title.split_once(" - ") {
+        Some((a, t)) if !norm(t).is_empty() && norm(a) == norm(artist) => t.trim(),
+        _ => title,
+    }
+}
+
+/// last.fm has a page for every misspelled song somebody ever listened to. Real ones have an album or a cover.
+fn well_known(m: &Match) -> bool {
+    !m.album.is_empty() || !m.cover.is_empty()
+}
+
 fn finish(m: Match, tag_album: &str) -> MatchEntry {
     MatchEntry {
         album: if m.album.is_empty() { tag_album.to_string() } else { m.album },
@@ -451,7 +476,7 @@ pub fn auto_match(
     album: &str,
 ) -> Option<MatchEntry> {
     let unknown = artist.trim().is_empty() || artist.to_lowercase().contains("unknown");
-    let ct = clean(title, true);
+    let ct = clean(without_artist(title, artist), true);
     let mut cands: Vec<(String, String)> = Vec::new();
     if !unknown && !ct.is_empty() {
         cands.push((artist.trim().to_string(), ct.clone()));
@@ -459,21 +484,30 @@ pub fn auto_match(
     if !unknown && artist.contains(", ") && !ct.is_empty() {
         cands.push((artist.split(", ").next().unwrap_or("").to_string(), ct.clone()));
     }
-    if let Some(c) = from_filename(path) {
+    if let Some(c) = from_filename(path).filter(|c| !cands.contains(c)) {
         cands.push(c);
     }
+    // a page nobody else listens to is only used when nothing better turns up
+    let mut obscure = None;
     for (a, t) in &cands {
-        if let Some(m) = track_info(key, a, t) {
-            return Some(finish(m, album));
+        match track_info(key, a, t) {
+            Some(m) if well_known(&m) => return Some(finish(m, album)),
+            Some(m) => obscure = obscure.or(Some(m)),
+            None => {}
         }
     }
     for (a, t) in &cands {
-        for r in search(key, a, t).into_iter().take(5) {
-            if similar(&r.artist, a) {
-                let m = track_info(key, &r.artist, &r.title).unwrap_or(r);
+        let best = search(key, a, t).into_iter().take(5).find(|r| similar(&r.artist, a) && similar(&r.title, t));
+        if let Some(r) = best {
+            // (results from the website already have everything)
+            let m = if well_known(&r) { r } else { track_info(key, &r.artist, &r.title).unwrap_or(r) };
+            if well_known(&m) || obscure.is_none() {
                 return Some(finish(m, album));
             }
         }
+    }
+    if let Some(m) = obscure {
+        return Some(finish(m, album));
     }
     if ct.is_empty() {
         return None;
@@ -484,7 +518,7 @@ pub fn auto_match(
         .find(|r| !unknown && similar(&r.artist, artist))
         .or_else(|| if unknown { results.first() } else { None })
         .cloned()?;
-    let m = track_info(key, &pick.artist, &pick.title).unwrap_or(pick);
+    let m = if well_known(&pick) { pick } else { track_info(key, &pick.artist, &pick.title).unwrap_or(pick) };
     Some(finish(m, album))
 }
 
@@ -505,7 +539,9 @@ pub fn now_playing(c: &Creds, artist: &str, title: &str, album: &str, duration: 
     post(m, &c.secret).map(|_| ())
 }
 
-pub fn scrobble(c: &Creds, entries: &[ScrobbleEntry]) -> Result<(), String> {
+/// Sends listens, 50 at a time. Also tells how many of them arrived when a later part fails.
+pub fn scrobble(c: &Creds, entries: &[ScrobbleEntry]) -> (usize, Result<(), String>) {
+    let mut sent = 0;
     for chunk in entries.chunks(50) {
         let mut m = p(&[
             ("method", "track.scrobble"),
@@ -523,9 +559,12 @@ pub fn scrobble(c: &Creds, entries: &[ScrobbleEntry]) -> Result<(), String> {
                 m.insert(format!("duration[{i}]"), e.duration.to_string());
             }
         }
-        post(m, &c.secret)?;
+        if let Err(e) = post(m, &c.secret) {
+            return (sent, Err(e));
+        }
+        sent += chunk.len();
     }
-    Ok(())
+    (sent, Ok(()))
 }
 
 #[cfg(test)]
@@ -539,6 +578,15 @@ mod tests {
         assert_eq!(clean("Song (feat. Someone)", true), "Song");
         assert_eq!(clean("Song (feat. Someone)", false), "Song (feat. Someone)");
         assert_eq!(clean("Song (Live at Wembley)", true), "Song (Live at Wembley)");
+    }
+
+    #[test]
+    fn artist_in_the_title() {
+        assert_eq!(without_artist("Daft Punk - Digital Love", "daft punk"), "Digital Love");
+        assert_eq!(without_artist("Up - Down", "Daft Punk"), "Up - Down");
+        assert_eq!(without_artist("Daft Punk - ", "Daft Punk"), "Daft Punk - ");
+        assert!(!real_cover("https://lastfm-img.freetls.fastly.net/i/u/ar0/4128a6eb29f94943c9d206c08e625904.jpg"));
+        assert!(real_cover("https://lastfm-img.freetls.fastly.net/i/u/ar0/938222f5dd7c4af1818c353234bcd9a7.jpg"));
     }
 
     #[test]

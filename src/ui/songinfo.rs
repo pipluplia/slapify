@@ -1,6 +1,6 @@
 //! The "more info" window of a song, and finding a link to share it.
 use crate::app::{run, App};
-use crate::library::Track;
+use crate::library::{Song, Track};
 use eframe::egui::{self, RichText};
 use lofty::prelude::*;
 use crate::ytmeta::{key, strip_noise};
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 /// The open "more info" window.
 pub struct SongInfo {
-    track: Track,
+    track: Song,
     rows: Vec<(&'static str, String)>,
 }
 

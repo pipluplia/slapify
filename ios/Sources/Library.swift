@@ -1,5 +1,6 @@
 import AVFoundation
 import AudioToolbox
+import ImageIO
 import UIKit
 
 struct Track: Codable, Identifiable, Hashable {
@@ -48,8 +49,8 @@ struct Stat: Codable {
 final class Library: ObservableObject {
     static let audio = ["mp3", "flac", "m4a", "aac", "wav", "aif", "aiff", "caf"]
 
-    @Published var local: [Track] = Store.load("library.json", [])
-    @Published var remote: [Track] = Store.load("remote.json", [])
+    @Published var local: [Track] = Store.load("library.json", []) { didSet { forgetLists() } }
+    @Published var remote: [Track] = Store.load("remote.json", []) { didSet { forgetLists() } }
     @Published var playlists: [Playlist] = Store.load("playlists.json", []) { didSet { Store.save("playlists.json", playlists) } }
     @Published var server: String = UserDefaults.standard.string(forKey: "server") ?? ""
     @Published var password: String = UserDefaults.standard.string(forKey: "password") ?? ""
@@ -70,15 +71,27 @@ final class Library: ObservableObject {
     var mostPlayed: [Track] { all.filter { stat($0.id).plays > 0 }.sorted { stat($0.id).plays > stat($1.id).plays } }
     @Published var busy = false
     /// the server answered the last time it was asked
-    @Published var online = false
+    @Published var online = false { didSet { if online != oldValue { forgetLists() } } }
     @Published var disconnected = UserDefaults.standard.bool(forKey: "disconnected") {
         didSet { UserDefaults.standard.set(disconnected, forKey: "disconnected") }
     }
     private var edits: [String: [String]] = Store.load("edits.json", [:])
     @Published var serverLists: [ServerList] = []
 
+    /// the sorted list and the songs by id, worked out when they are first needed after a change
+    private var sorted: [Track]?
+    private var byId: [String: Track]?
+
+    private func forgetLists() {
+        sorted = nil
+        byId = nil
+    }
+
     var all: [Track] {
-        (local + remote.filter { online || isDownloaded($0) }).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        if let sorted { return sorted }
+        let list = (local + remote.filter { online || isDownloaded($0) }).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        sorted = list
+        return list
     }
 
     func isDownloaded(_ t: Track) -> Bool { t.isRemote && FileManager.default.fileExists(atPath: t.kept.path) }
@@ -86,6 +99,7 @@ final class Library: ObservableObject {
     func download(song t: Track) async {
         if await fetch(t, keep: true) != nil {
             objectWillChange.send()
+            forgetLists()
             Haptic.done()
         }
     }
@@ -126,6 +140,7 @@ final class Library: ObservableObject {
     func edit(_ t: Track, title: String, artist: String, album: String, cover: Data?) {
         if let cover {
             try? cover.write(to: coverFile(t.id))
+            ownCovers.insert(Store.key(t.id))
             covers.removeAllObjects()
         }
         // lyrics are filed under the title, so they move along
@@ -141,11 +156,15 @@ final class Library: ObservableObject {
         local = local.map(applied)
         remote = remote.map(applied)
         if t.isRemote, let new = track(t.id)?.kept, new != oldKept { try? FileManager.default.moveItem(at: oldKept, to: new) }
+        forgetLists()
         Store.save("library.json", local)
         Store.save("remote.json", remote)
     }
 
-    func track(_ id: String) -> Track? { local.first { $0.id == id } ?? remote.first { $0.id == id } }
+    func track(_ id: String) -> Track? {
+        if byId == nil { byId = Dictionary(local.map { ($0.id, $0) } + remote.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
+        return byId?[id]
+    }
 
     var albums: [(name: String, artist: String, tracks: [Track])] {
         Dictionary(grouping: all.filter { !$0.album.isEmpty }, by: { $0.album })
@@ -258,6 +277,7 @@ final class Library: ObservableObject {
             Store.save("library.json", local)
         }
         objectWillChange.send()
+        forgetLists()
     }
 
     // MARK: the song server
@@ -406,14 +426,41 @@ final class Library: ObservableObject {
 
     // MARK: covers
 
-    private var covers = NSCache<NSString, UIImage>()
+    private var covers: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 48 << 20
+        return c
+    }()
     private var noCover: Set<String> = []
+    /// the songs with a picture the user picked, by the name of its file
+    private lazy var ownCovers = Set((try? FileManager.default.contentsOfDirectory(atPath: Store.support.appendingPathComponent("own_covers").path)) ?? [])
+
+    /// scaled down while it is read: `side` is the most pixels it may have in one direction
+    private static func picture(_ data: Data, side: Int) -> UIImage? {
+        let how = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: side,
+                   kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let small = CGImageSourceCreateThumbnailAtIndex(source, 0, how) else { return UIImage(data: data) }
+        return UIImage(cgImage: small)
+    }
+
+    private func keep(_ img: UIImage, _ key: String) {
+        covers.setObject(img, forKey: key as NSString, cost: Int(img.size.width * img.scale * img.size.height * img.scale * 4))
+    }
 
     /// the embedded picture, the server's, or (failing that) one found on last.fm
-    func cover(_ t: Track) async -> UIImage? {
+    func cover(_ t: Track, side: Int = 900) async -> UIImage? {
         let id = t.album.isEmpty ? t.id : t.artist + "\u{1}" + t.album
-        if let d = try? Data(contentsOf: coverFile(t.id)), let img = UIImage(data: d) { return img }
-        if let c = covers.object(forKey: id as NSString) { return c }
+        if ownCovers.contains(Store.key(t.id)) {
+            let key = "own\u{1}\(t.id)\u{1}\(side)"
+            if let c = covers.object(forKey: key as NSString) { return c }
+            if let d = try? Data(contentsOf: coverFile(t.id)), let img = Self.picture(d, side: side) {
+                keep(img, key)
+                return img
+            }
+        }
+        let key = "\(id)\u{1}\(side)"
+        if let c = covers.object(forKey: key as NSString) { return c }
         if noCover.contains(id) { return nil }
         let file = Store.make(Store.caches.appendingPathComponent("covers")).appendingPathComponent(Store.key(id))
         var data = try? Data(contentsOf: file)
@@ -429,11 +476,11 @@ final class Library: ObservableObject {
             if data == nil { data = await LastFMWeb.cover(artist: t.artist, album: t.album, title: t.title) }
             if let data { try? data.write(to: file) }
         }
-        guard let data, let img = UIImage(data: data) else {
+        guard let data, let img = Self.picture(data, side: side) else {
             noCover.insert(id)
             return nil
         }
-        covers.setObject(img, forKey: id as NSString)
+        keep(img, key)
         return img
     }
 }

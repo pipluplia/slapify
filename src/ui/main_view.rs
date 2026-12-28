@@ -105,7 +105,8 @@ impl App {
                     });
                 ui.label(RichText::new("sort").color(c(self.ui.muted)));
             }
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 search").desired_width(220.0));
+            let field = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("search").desired_width(200.0).margin(super::SEARCH_MARGIN));
+            super::search_icon(ui, field.rect, c(self.ui.muted));
         });
     }
 
@@ -121,7 +122,7 @@ impl App {
                 "playlist".to_string(),
             ),
             View::Album(k) => {
-                let a = self.albums.iter().find(|a| a.key == *k);
+                let a = self.album_at.get(k).and_then(|&i| self.albums.get(i));
                 (a.map(|a| a.name.clone()).unwrap_or_default(), a.map(|a| a.artist.clone()).unwrap_or_default())
             }
             View::Artist(n) => (n.clone(), "artist".to_string()),
@@ -339,6 +340,8 @@ impl App {
             accent
         };
         let by_path = &self.by_path;
+        // (the same for every selected row)
+        let marked: Vec<usize> = if selected.is_empty() { Vec::new() } else { visible.iter().copied().filter(|i| selected.contains(i)).collect() };
         let table_outer = ui.available_rect_before_wrap();
         let clip_rect = Rect::from_min_max(
             egui::pos2(table_outer.left(), table_outer.top() + 28.0),
@@ -506,17 +509,18 @@ impl App {
                     });
                 }
                 let resp = row.response();
-                let targets: Vec<usize> = if is_sel {
-                    visible.iter().copied().filter(|i| selected.contains(i)).collect()
-                } else if let (Some(g), false) = (group, mods.ctrl) {
-                    // a grouped song drags its whole group; hold ctrl to drag just this one
-                    let mut all: Vec<usize> = queue.groups[g].iter().filter_map(|p| by_path.get(p).copied()).collect();
-                    if !all.contains(&li) {
-                        all.push(li);
-                    }
-                    all
+                let mut own = vec![li];
+                let targets: &[usize] = if is_sel {
+                    &marked
                 } else {
-                    vec![li]
+                    if let (Some(g), false) = (group, mods.ctrl) {
+                        // a grouped song drags its whole group; hold ctrl to drag just this one
+                        own = queue.groups[g].iter().filter_map(|p| by_path.get(p).copied()).collect();
+                        if !own.contains(&li) {
+                            own.push(li);
+                        }
+                    }
+                    &own
                 };
                 if resp.clicked() {
                     acts.push(Act::Select { vi, ctrl: mods.ctrl, shift: mods.shift });
@@ -528,7 +532,7 @@ impl App {
                     acts.push(Act::PlayList(visible.clone(), vi));
                 }
                 if resp.drag_started() {
-                    resp.dnd_set_drag_payload(DragRows(targets.clone()));
+                    resp.dnd_set_drag_payload(DragRows(targets.to_vec()));
                 }
                 let many = targets.len() > 1;
                 resp.context_menu(|ui| {
@@ -537,15 +541,15 @@ impl App {
                         ui.close_menu();
                     }
                     if ui.button(if many { "play next (selected)" } else { "play next" }).clicked() {
-                        acts.push(Act::PlayNext(targets.clone()));
+                        acts.push(Act::PlayNext(targets.to_vec()));
                         ui.close_menu();
                     }
                     if ui.button(if many { "add selected to queue" } else { "add to queue" }).clicked() {
-                        acts.push(Act::Enqueue(targets.clone()));
+                        acts.push(Act::Enqueue(targets.to_vec()));
                         ui.close_menu();
                     }
                     if ui.button(if liked && !many { "remove from liked" } else { "like" }).clicked() {
-                        acts.push(Act::Like(targets.clone()));
+                        acts.push(Act::Like(targets.to_vec()));
                         ui.close_menu();
                     }
                     ui.menu_button("add to playlist", |ui| {
@@ -554,7 +558,7 @@ impl App {
                         }
                         for (pi, l) in playlists.lists.iter().enumerate() {
                             if ui.button(&l.name).clicked() {
-                                acts.push(Act::AddToPlaylist(pi, targets.clone()));
+                                acts.push(Act::AddToPlaylist(pi, targets.to_vec()));
                                 ui.close_menu();
                             }
                         }
@@ -563,19 +567,19 @@ impl App {
                         ui.separator();
                     }
                     if many && ui.button("group selected songs").clicked() {
-                        acts.push(Act::Group(targets.clone()));
+                        acts.push(Act::Group(targets.to_vec()));
                         ui.close_menu();
                     }
                     if group.is_some() && ui.button("ungroup").clicked() {
-                        acts.push(Act::Ungroup(targets.clone()));
+                        acts.push(Act::Ungroup(targets.to_vec()));
                         ui.close_menu();
                     }
                     ui.separator();
                     let paths: Vec<String> = targets.iter().filter_map(|&i| lib.get(i).map(|t| t.path.clone())).collect();
                     for fa in super::song_flag_menu(ui, flags, groups_ref, &paths, group) {
                         match fa {
-                            super::FlagAct::Spin => acts.push(Act::ToggleSpin(targets.clone())),
-                            super::FlagAct::Private => acts.push(Act::TogglePrivate(targets.clone())),
+                            super::FlagAct::Spin => acts.push(Act::ToggleSpin(targets.to_vec())),
+                            super::FlagAct::Private => acts.push(Act::TogglePrivate(targets.to_vec())),
                             super::FlagAct::GroupColor(g, c) => acts.push(Act::GroupColor(g, c)),
                         }
                     }
@@ -593,11 +597,11 @@ impl App {
                     if targets.iter().any(|&i| lib[i].path.starts_with(&remote_prefix))
                         && ui.button(if many { "download selected" } else { "download" }).clicked()
                     {
-                        acts.push(Act::SaveRemote(targets.clone()));
+                        acts.push(Act::SaveRemote(targets.to_vec()));
                         ui.close_menu();
                     }
                     if ui.button(if many { "edit tags (selected)..." } else { "edit tags..." }).clicked() {
-                        acts.push(Act::EditMeta(targets.clone()));
+                        acts.push(Act::EditMeta(targets.to_vec()));
                         ui.close_menu();
                     }
                     if !many && ui.button("match on last.fm...").clicked() {
@@ -615,7 +619,7 @@ impl App {
                             ui.close_menu();
                         }
                         if ui.button("remove from playlist").clicked() {
-                            acts.push(Act::RemoveFromPlaylist(pi, targets.clone()));
+                            acts.push(Act::RemoveFromPlaylist(pi, targets.to_vec()));
                             ui.close_menu();
                         }
                     }
@@ -637,20 +641,21 @@ impl App {
         let s = self.ui.album_tile_size;
         let rounding = self.ui.rounding;
         let mut goto = None;
-        egui::ScrollArea::vertical().id_salt("albums_scroll").show(ui, |ui| {
-            if !q.is_empty() && !self.albums.iter().any(|a| a.name.to_lowercase().contains(&q) || a.artist.to_lowercase().contains(&q)) {
-                ui.label(RichText::new("no albums match the search").color(muted));
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::splat(16.0);
-                for a in &self.albums {
-                    if !q.is_empty() && !a.name.to_lowercase().contains(&q) && !a.artist.to_lowercase().contains(&q) {
-                        continue;
-                    }
+        let list: Vec<usize> = (0..self.albums.len())
+            .filter(|&i| q.is_empty() || self.albums[i].name.to_lowercase().contains(&q) || self.albums[i].artist.to_lowercase().contains(&q))
+            .collect();
+        if list.is_empty() && !q.is_empty() {
+            ui.label(RichText::new("no albums match the search").color(muted));
+        }
+        const GAP: f32 = 16.0;
+        ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+        // only the rows of tiles that are in view are laid out
+        let per_row = (((ui.available_width() + GAP) / (s + GAP)) as usize).max(1);
+        egui::ScrollArea::vertical().id_salt("albums_scroll").auto_shrink([false, true]).show_rows(ui, s + 46.0, list.len().div_ceil(per_row), |ui, rows| {
+            for row in list.chunks(per_row).skip(rows.start).take(rows.len()) {
+                ui.horizontal(|ui| for &i in row {
+                    let a = &self.albums[i];
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(s, s + 46.0), Sense::click());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
                     let art_rect = Rect::from_min_size(rect.min, Vec2::splat(s));
                     let key = format!("album:{}", a.key);
                     match self.art.get(&key) {
@@ -658,7 +663,7 @@ impl App {
                             egui::Image::new((tex.id(), Vec2::splat(s))).rounding(rounding).paint_at(ui, art_rect);
                         }
                         None => {
-                            art_request(&mut self.art_pending, &self.art_tx, &key, ArtSrc::Audio(a.first_path.clone()));
+                            art_request(&mut self.art_pending, &self.art_tx, &key, ArtSrc::Audio(self.library[a.songs[0]].path.clone()));
                             let p = ui.painter_at(rect);
                             p.rect_filled(art_rect, rounding, tint(&a.name));
                             p.text(
@@ -685,15 +690,15 @@ impl App {
                     p.text(
                         egui::pos2(rect.left(), rect.top() + s + 26.0),
                         Align2::LEFT_TOP,
-                        clip(&format!("{} · {}", a.artist, a.count), chars),
+                        clip(&format!("{} · {}", a.artist, a.songs.len()), chars),
                         FontId::proportional(12.0),
                         muted,
                     );
                     if resp.clicked() {
                         goto = Some(View::Album(a.key.clone()));
                     }
-                }
-            });
+                });
+            }
         });
         if let Some(v) = goto {
             self.view = v;
@@ -723,7 +728,10 @@ impl App {
                 art_request(&mut self.art_pending, &self.art_tx, key, src);
                 let p = ui.painter_at(rect);
                 p.rect_filled(art_rect, rounding, tint(title));
-                p.text(art_rect.center(), Align2::CENTER_CENTER, letter, FontId::proportional(s * 0.4), Color32::from_white_alpha(190));
+                match letter {
+                    "♥" => super::icons::paint_icon(&p, "like", art_rect.center(), s * 0.18, Color32::from_white_alpha(190)),
+                    _ => drop(p.text(art_rect.center(), Align2::CENTER_CENTER, letter, FontId::proportional(s * 0.4), Color32::from_white_alpha(190))),
+                }
             }
         }
         let p = ui.painter_at(rect);
@@ -760,7 +768,7 @@ impl App {
                     goto = Some(View::Liked);
                 }
                 for i in 0..self.playlists.lists.len() {
-                    let l = self.playlists.lists[i].clone();
+                    let l = &self.playlists.lists[i];
                     let (key, src) = if !l.image.is_empty() {
                         (format!("pl:{}", l.image), ArtSrc::Image(l.image.clone()))
                     } else if let Some(p) = l.tracks.first() {
@@ -769,7 +777,8 @@ impl App {
                         (format!("home:pl{i}"), ArtSrc::Image(String::new()))
                     };
                     let letter = l.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                    if self.home_tile(ui, s, &key, src, &letter, &l.name, &super::count(l.tracks.len(), "song")) {
+                    let (name, count) = (l.name.clone(), super::count(l.tracks.len(), "song"));
+                    if self.home_tile(ui, s, &key, src, &letter, &name, &count) {
                         goto = Some(View::Playlist(i));
                     }
                 }
@@ -777,15 +786,7 @@ impl App {
             ui.add_space(14.0);
             ui.label(RichText::new("recently added").strong().color(muted));
             ui.add_space(4.0);
-            // the 12 newest files, found in one pass
-            let mut newest: Vec<usize> = Vec::new();
-            for (i, t) in self.library.iter().enumerate() {
-                if newest.len() < 12 || t.mtime > self.library[*newest.last().unwrap_or(&i)].mtime {
-                    let at = newest.iter().position(|&j| self.library[j].mtime < t.mtime).unwrap_or(newest.len());
-                    newest.insert(at, i);
-                    newest.truncate(12);
-                }
-            }
+            let newest = self.newest.clone();
             if newest.is_empty() {
                 ui.label(RichText::new("no music yet, add a folder in settings").color(muted));
             }

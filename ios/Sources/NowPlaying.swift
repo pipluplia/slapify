@@ -60,13 +60,13 @@ struct NowPlayingView: View {
                         HStack(spacing: 30) {
                             art(min(g.size.height * 0.7, g.size.width * 0.4), hidden: false)
                             VStack(spacing: 12) {
-                                LyricsView(accent: accent)
+                                LyricsView(clock: player.clock, accent: accent)
                                 controls
                             }
                         }
                     } else if showLyrics {
                         header
-                        LyricsView(accent: accent)
+                        LyricsView(clock: player.clock, accent: accent)
                         controls
                     } else {
                         Spacer()
@@ -162,7 +162,7 @@ struct NowPlayingView: View {
                     Button { menu = true } label: { Image(systemName: "ellipsis.circle.fill").font(.title) }.buttonStyle(Press())
                 }
             }
-            Scrubber(accent: accent)
+            Scrubber(clock: player.clock, accent: accent)
             if !player.error.isEmpty { Text(player.error).font(theme.font(12)).foregroundStyle(.red) }
             HStack {
                 button("shuffle", "shuffle", 20, player.shuffle) { player.toggleShuffle() }
@@ -215,13 +215,14 @@ struct RoutePicker: UIViewRepresentable {
 /// a bar that grows while you hold it, with a tick when you grab and let go
 struct Scrubber: View {
     @EnvironmentObject var player: Player
+    @ObservedObject var clock: PlaybackClock
     let accent: Color
     @State private var drag: Double?
     @State private var origin = 0.0
 
     var body: some View {
         let d = max(player.duration, 1)
-        let at = drag ?? player.time
+        let at = drag ?? clock.time
         VStack(spacing: 4) {
             GeometryReader { g in
                 ZStack(alignment: .leading) {
@@ -270,11 +271,12 @@ struct Scrubber: View {
 struct LyricsView: View {
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var player: Player
+    @ObservedObject var clock: PlaybackClock
     let accent: Color
 
     var body: some View {
         if let l = player.lyrics, !l.lines.isEmpty {
-            let now = l.index(at: player.time)
+            let now = l.index(at: clock.time)
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 18) {

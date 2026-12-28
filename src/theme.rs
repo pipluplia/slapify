@@ -66,6 +66,11 @@ pub fn apply(ctx: &egui::Context, p: &UiProfile, dynamic: Option<[u8; 3]>) {
     v.widgets.active.weak_bg_fill = mix(surface, toward, 0.2);
     v.widgets.open.bg_fill = mix(surface, toward, 0.12);
     v.widgets.open.weak_bg_fill = mix(surface, toward, 0.12);
+    // slider rails and the boxes of checkboxes: they have to stand out from the page behind them
+    v.widgets.inactive.bg_fill = mix(surface, toward, 0.18);
+    v.widgets.hovered.bg_fill = mix(surface, toward, 0.26);
+    v.widgets.active.bg_fill = mix(surface, toward, 0.32);
+    v.slider_trailing_fill = true;
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -145,9 +150,30 @@ pub fn apply(ctx: &egui::Context, p: &UiProfile, dynamic: Option<[u8; 3]>) {
     });
 }
 
+/// The contents of an installed font without reading it into memory: the system loads only the parts that are
+/// used and can drop them again. The big fonts for Japanese, Korean and Chinese are 10 to 20 MB each, and
+/// egui keeps a second copy of every font it is handed as plain bytes.
+fn mapped(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    // each file is mapped once and stays that way, because the fonts keep pointing into it
+    static MAPS: LazyLock<Mutex<HashMap<std::path::PathBuf, &'static [u8]>>> = LazyLock::new(Default::default);
+    let mut maps = MAPS.lock().ok()?;
+    if let Some(m) = maps.get(path) {
+        return Some(m);
+    }
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: only used for fonts in the system's font folders. They are not rewritten in place while in use
+    // (font installers put a new file there instead).
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let bytes: &'static [u8] = Box::leak(Box::new(map));
+    maps.insert(path.to_path_buf(), bytes);
+    Some(bytes)
+}
+
 /// Some fonts (pixel fonts especially) sit high or low in their line, so button text looks off-centre.
 /// This measures where a capital letter lands and shifts the font so it is in the middle.
-fn centered(bytes: Vec<u8>) -> egui::FontData {
+fn centered(bytes: std::borrow::Cow<'static, [u8]>) -> egui::FontData {
     use ab_glyph::Font;
     let shift = ab_glyph::FontRef::try_from_slice(&bytes).ok().and_then(|f| {
         let cap = f.outline(f.glyph_id('H'))?.bounds;
@@ -155,31 +181,44 @@ fn centered(bytes: Vec<u8>) -> egui::FontData {
         let height = f.ascent_unscaled() - f.descent_unscaled() + f.line_gap_unscaled();
         (height > 0.0).then(|| (height / 2.0 - (f.ascent_unscaled() - cap / 2.0)) / height)
     });
-    let mut data = egui::FontData::from_owned(bytes);
+    let mut data = match bytes {
+        std::borrow::Cow::Borrowed(b) => egui::FontData::from_static(b),
+        std::borrow::Cow::Owned(b) => egui::FontData::from_owned(b),
+    };
     data.tweak.y_offset_factor = shift.unwrap_or(0.0).clamp(-0.2, 0.2);
     data
 }
 
 pub fn apply_font(ctx: &egui::Context, path: &str) -> Result<(), String> {
+    ctx.set_fonts(font_definitions(path)?);
+    Ok(())
+}
+
+fn font_definitions(path: &str) -> Result<egui::FontDefinitions, String> {
     let mut fonts = egui::FontDefinitions::default();
     // empty = the system font (falls back to the built in one), "@builtin" = the built in one on purpose
     let sys_font = if path.is_empty() { crate::sys::system_font() } else { None };
     if let Some(sp) = sys_font {
-        if let Ok(bytes) = std::fs::read(&sp) {
-            if ab_glyph::FontRef::try_from_slice(&bytes).is_ok() {
-                fonts.font_data.insert("system".into(), centered(bytes));
+        if let Some(bytes) = mapped(&sp) {
+            if ab_glyph::FontRef::try_from_slice(bytes).is_ok() {
+                fonts.font_data.insert("system".into(), centered(bytes.into()));
                 if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                     f.insert(0, "system".into());
                 }
             }
         }
     } else if path == "@montserrat" {
-        fonts.font_data.insert("montserrat".into(), centered(include_bytes!("../assets/Montserrat-Regular.ttf").to_vec()));
+        fonts.font_data.insert("montserrat".into(), centered(include_bytes!("../assets/Montserrat-Regular.ttf")[..].into()));
         if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             f.insert(0, "montserrat".into());
         }
     } else if !path.is_empty() && path != "@builtin" {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read font: {e}"))?;
+        // (a font file somewhere else may be replaced or deleted by its owner at any time: that one is read)
+        let installed = crate::sys::font_dirs().iter().any(|d| std::path::Path::new(path).starts_with(d));
+        let bytes: std::borrow::Cow<'static, [u8]> = match installed.then(|| mapped(path.as_ref())).flatten() {
+            Some(b) => b.into(),
+            None => std::fs::read(path).map_err(|e| format!("cannot read font: {e}"))?.into(),
+        };
         ab_glyph::FontRef::try_from_slice(&bytes).map_err(|_| "that font file is not supported".to_string())?;
         fonts.font_data.insert("custom".into(), centered(bytes));
         if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
@@ -188,18 +227,41 @@ pub fn apply_font(ctx: &egui::Context, path: &str) -> Result<(), String> {
     }
     // characters the chosen font does not have (Japanese, Korean, Chinese) come from the system's fonts
     for (i, fp) in crate::sys::fallback_fonts().into_iter().enumerate() {
-        let Ok(bytes) = std::fs::read(&fp) else { continue };
-        if ab_glyph::FontRef::try_from_slice(&bytes).is_err() {
+        let Some(bytes) = mapped(&fp) else { continue };
+        if ab_glyph::FontRef::try_from_slice(bytes).is_err() {
             continue;
         }
         let name = format!("fallback{i}");
-        fonts.font_data.insert(name.clone(), egui::FontData::from_owned(bytes));
+        fonts.font_data.insert(name.clone(), egui::FontData::from_static(bytes));
         for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             if let Some(f) = fonts.families.get_mut(&fam) {
                 f.push(name.clone());
             }
         }
     }
-    ctx.set_fonts(fonts);
-    Ok(())
+    Ok(fonts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows and macOS always come with these fonts; a Linux build machine may not have any.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn japanese_korean_and_chinese_can_be_shown() {
+        use ab_glyph::Font;
+        let fonts = font_definitions("").unwrap();
+        assert!(fonts.font_data.iter().filter(|(n, _)| n.starts_with("fallback") || *n == "system").all(|(_, d)| matches!(d.font, std::borrow::Cow::Borrowed(_))), "big fonts are not copied into memory");
+        let used: Vec<_> = fonts.families[&egui::FontFamily::Proportional].iter().map(|n| ab_glyph::FontRef::try_from_slice(&fonts.font_data[n].font).unwrap()).collect();
+        for c in ['a', 'é', 'Ж', 'あ', 'カ', '漢', '한', '글', '们'] {
+            assert!(used.iter().any(|f| f.glyph_id(c).0 != 0), "no font has {c}");
+        }
+    }
+
+    #[test]
+    fn unusable_fonts_are_refused() {
+        assert!(font_definitions("/no/such/font.ttf").is_err());
+        assert!(font_definitions("@montserrat").unwrap().font_data.contains_key("montserrat"));
+    }
 }

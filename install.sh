@@ -15,7 +15,7 @@ set -eu
 cd "$(dirname "$0")"
 
 # no source next to the script (e.g. piped from curl): download a prebuilt release instead of compiling
-REPO="${SLOPPIFY_REPO:-YOURNAME/sloppify}"
+REPO="${SLOPPIFY_REPO:-zanyvinyl/sloppify}"
 PREBUILT=0
 [ -f Cargo.toml ] || PREBUILT=1
 
@@ -169,7 +169,6 @@ DL=$(mktemp -d)
 trap 'rm -rf "$DL"' EXIT
 if [ "$PREBUILT" = 1 ]; then
   BASE="https://github.com/$REPO/releases/latest/download"
-  case "$REPO" in YOURNAME/*) echo "set SLOPPIFY_REPO=owner/name to the GitHub repository that has the releases" >&2; [ "$DRY" = 1 ] || exit 1 ;; esac
   if [ "$OS" = Darwin ]; then
     say "downloading Sloppify.dmg"
     run curl -fL --retry 5 --retry-all-errors "$BASE/Sloppify.dmg" -o "$DL/Sloppify.dmg"
@@ -259,7 +258,11 @@ if [ "$SERVER" = 1 ]; then
   ENVF="$HOME/.config/sloppify/server.env"
   if [ "$DRY" = 0 ]; then
     umask 077
-    printf 'SLOPPIFY_PASSWORD=%s\n' "$PASSWORD" > "$ENVF"
+    # inside the quotes of these files, backslashes and quotes need a backslash
+    quote() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
+    printf 'SLOPPIFY_PASSWORD="%s"\n' "$(quote "$PASSWORD")" > "$ENVF"
+    # (systemd also gives % and $ a meaning on the command line)
+    MUSIC_ARG=$(quote "$MUSIC" | sed 's/%/%%/g; s/\$/$$/g')
     UNIT=$(mktemp)
     cat > "$UNIT" <<EOF
 [Unit]
@@ -270,7 +273,7 @@ Wants=network-online.target
 [Service]
 User=$(id -un)
 EnvironmentFile=$ENVF
-ExecStart=$HOME/.local/bin/sloppify --serve --port $PORT $MUSIC
+ExecStart=$HOME/.local/bin/sloppify --serve --port $PORT "$MUSIC_ARG"
 Restart=on-failure
 
 [Install]

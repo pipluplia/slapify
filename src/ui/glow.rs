@@ -74,6 +74,10 @@ impl App {
     pub fn glow_texture(&mut self, ctx: &egui::Context, path: &str, radius: f32) -> Option<(egui::TextureHandle, Vec2)> {
         let key = format!("{path}|{:.0}", radius);
         if !self.glow_tex.contains_key(&key) {
+            // dragging the size slider makes one after the other: a handful is enough
+            if self.glow_tex.len() >= 24 {
+                self.glow_tex.clear();
+            }
             let made = crate::gfx::glow_mask(path, radius).map(|(img, pad)| {
                 let ratio = Vec2::new(
                     pad as f32 / (img.size[0] as f32 - 2.0 * pad as f32).max(1.0),

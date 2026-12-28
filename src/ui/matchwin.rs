@@ -55,7 +55,7 @@ impl App {
                     let mut pick = None;
                     for r in &w.results {
                         if ui
-                            .selectable_label(false, format!("{} - {}", r.artist, r.title))
+                            .selectable_label(false, if r.album.is_empty() { format!("{} - {}", r.artist, r.title) } else { format!("{} - {}  ({})", r.artist, r.title, r.album) })
                             .clicked()
                         {
                             pick = Some(r.clone());
@@ -64,6 +64,9 @@ impl App {
                     if let Some(r) = pick {
                         w.artist = r.artist;
                         w.title = r.title;
+                        if !r.album.is_empty() {
+                            w.album = r.album;
+                        }
                     }
                 });
             });
@@ -98,9 +101,9 @@ impl App {
             } else {
                 self.matches.remove(&w.path);
             }
-            config::save("matches.json", &self.matches);
+            config::save_compact("matches.json", &self.matches);
             let is_current = self.queue.current.as_ref().map(|t| t.path == w.path).unwrap_or(false);
-            self.cover_urls.remove(&w.path);
+            self.cover_urls_dirty |= self.cover_urls.remove(&w.path).is_some();
             if is_current {
                 self.sync_media();
                 self.sync_discord();

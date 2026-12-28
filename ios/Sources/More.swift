@@ -66,9 +66,12 @@ enum Pictures {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         var out = Film(frames: [], ends: [])
         var total = 0.0
-        let small = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 600,
+        // all frames together stay under 64 MB: a long gif is kept smaller
+        let count = min(CGImageSourceGetCount(source), 200)
+        let side = Int(min(600, (Double(64 << 20) / Double(4 * max(count, 1))).squareRoot()))
+        let small = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: side,
                      kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
-        for i in 0..<min(CGImageSourceGetCount(source), 200) {
+        for i in 0..<count {
             guard let cg = CGImageSourceCreateThumbnailAtIndex(source, i, small) else { continue }
             let p = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
             let gif = p?[kCGImagePropertyGIFDictionary] as? [CFString: Any]

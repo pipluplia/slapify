@@ -150,16 +150,19 @@ pub fn run(args: &[String]) -> ! {
         println!("connect to {ip}:{}", srv.port);
     }
     let skip_prefix = crate::remote::cache_dir().to_string_lossy().to_string();
-    let mut cache: HashMap<String, library::Track> = config::load::<Vec<library::Track>>("library.json").into_iter().map(|t| (t.path.clone(), t)).collect();
+    // (the list has a file of its own: the app on the same computer may share other folders)
+    const LIST: &str = "library-serve.json";
+    let known = ["library.json", LIST].into_iter().flat_map(config::load::<Vec<library::Song>>);
+    let mut cache: HashMap<String, library::Song> = known.map(|t| (t.path.clone(), t)).collect();
     let share = st.share_playlists || args.iter().any(|a| a == "--share-playlists");
     loop {
         println!("scanning {}...", dirs.join(", "));
         let mut tracks = library::scan(&dirs, &[], &cache, |_| {});
-        for t in tracks.iter_mut() {
-            t.apply_fix(st.split_artists, &st.artist_keep);
-        }
+        library::fix_all(&mut tracks, st.split_artists, &st.artist_keep);
         println!("sharing {} songs", tracks.len());
         cache = tracks.iter().map(|t| (t.path.clone(), t.clone())).collect();
+        // the next start only has to read what is new
+        config::save_compact(LIST, &tracks);
         if let Ok(mut sh) = shared.lock() {
             sh.set(&tracks, &skip_prefix);
             sh.lists = if share { config::load::<crate::playlists::Playlists>("playlists.json").shared() } else { Vec::new() };

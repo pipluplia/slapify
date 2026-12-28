@@ -167,7 +167,9 @@ enum LastFMWeb {
 
     private static func page(_ path: String) async -> String? {
         guard let u = URL(string: "https://www.last.fm" + path), let (d, r) = await Net.get(u, headers: headers), r.statusCode == 200 else { return nil }
-        return String(decoding: d, as: UTF8.self)
+        let html = String(decoding: d, as: UTF8.self)
+        // sometimes a check that only a browser can pass comes instead of the page
+        return d.count < 20_000 && html.contains("<title>Client Challenge</title>") ? nil : html
     }
 
     /// the first capture of a pattern
@@ -183,11 +185,16 @@ enum LastFMWeb {
             .replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&amp;", with: "&")
     }
 
+    /// last.fm has two pictures that stand for "there is no cover"
+    static func isStar(_ link: String) -> Bool {
+        ["2a96cbd8b46e442fc41c2b86b821562f", "4128a6eb29f94943c9d206c08e625904"].contains { link.contains($0) }
+    }
+
     static func cover(artist: String, album: String, title: String) async -> Data? {
         if artist.isEmpty || artist == "unknown artist" { return nil }
         let path = album.isEmpty ? "/music/\(enc(artist))/_/\(enc(title))" : "/music/\(enc(artist))/\(enc(album))"
         guard let html = await page(path), let link = first(html, "property=\"og:image\"\\s+content=\"([^\"]+)\""),
-              !link.contains("2a96cbd8b46e442fc41c2b86b821562f"), !link.contains("/avatar"), !link.contains("default_"),
+              !isStar(link), !link.contains("/avatar"), !link.contains("default_"),
               let u = URL(string: link), let (d, r) = await Net.get(u), r.statusCode == 200 else { return nil }
         return d
     }
@@ -221,7 +228,7 @@ enum LastFMWeb {
             let artist = first(row, "class=\"chartlist-artist\".*?<a[^>]*>([^<]+)</a>") ?? ""
             let count = first(row, "chartlist-count-bar-value\">\\s*([0-9,]+)")
             let when = first(row, "class=\"chartlist-timestamp[^\"]*\".*?<span[^>]*>([^<]+)<")
-            let image = first(row, "<img[^>]*src=\"([^\"]+)\"").flatMap(URL.init(string:))
+            let image = first(row, "<img[^>]*src=\"([^\"]+)\"").flatMap { isStar($0) ? nil : URL(string: $0) }
             let now = row.contains("now-scrobbling")
             return ChartItem(name: name, sub: artist, detail: now ? "now playing" : count.map { "\($0) plays" } ?? when ?? "", image: image)
         }

@@ -32,7 +32,7 @@ fun NowPlaying(close: () -> Unit) {
                 IconButton(onClick = close) { Icon(Icons.Filled.KeyboardArrowDown, "close") }
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                if (showLyrics) LyricsView() else Cover(t, Modifier.fillMaxWidth().aspectRatio(1f, matchHeightConstraintsFirst = false))
+                if (showLyrics) LyricsView() else Cover(t, Modifier.fillMaxWidth().aspectRatio(1f, matchHeightConstraintsFirst = false), side = 640)
             }
             Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {

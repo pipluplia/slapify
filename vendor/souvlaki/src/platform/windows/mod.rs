@@ -167,8 +167,31 @@ impl MediaControls {
         Ok(())
     }
 
+    fn cover_stream(url: &str) -> Result<RandomAccessStreamReference, WindowsError> {
+        if url.starts_with("file://") {
+            // url is a file, load it manually
+            let path = url.trim_start_matches("file://");
+            let loader = windows::Storage::StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?;
+            let results = loader.get()?;
+            loader.Close()?;
+
+            RandomAccessStreamReference::CreateFromFile(&results)
+        } else {
+            RandomAccessStreamReference::CreateFromUri(&Uri::CreateUri(&HSTRING::from(url))?)
+        }
+    }
+
     /// Set the metadata of the currently playing media item.
     pub fn set_metadata(&mut self, metadata: MediaMetadata) -> Result<(), Error> {
+        // local change: a cover that is missing or cannot be read must neither stop the rest from being
+        // updated nor leave the picture of the song before in place
+        match metadata.cover_url.and_then(|url| Self::cover_stream(url).ok()) {
+            Some(cover) => self.display_updater.SetThumbnail(&cover)?,
+            None => {
+                self.display_updater.ClearAll()?;
+                self.display_updater.SetType(MediaPlaybackType::Music)?;
+            }
+        }
         let properties = self.display_updater.MusicProperties()?;
 
         if let Some(title) = metadata.title {
@@ -179,20 +202,6 @@ impl MediaControls {
         }
         if let Some(album) = metadata.album {
             properties.SetAlbumTitle(&HSTRING::from(album))?;
-        }
-        if let Some(url) = metadata.cover_url {
-            let stream = if url.starts_with("file://") {
-                // url is a file, load it manually
-                let path = url.trim_start_matches("file://");
-                let loader = windows::Storage::StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?;
-                let results = loader.get()?;
-                loader.Close()?;
-
-                RandomAccessStreamReference::CreateFromFile(&results)?
-            } else {
-                RandomAccessStreamReference::CreateFromUri(&Uri::CreateUri(&HSTRING::from(url))?)?
-            };
-            self.display_updater.SetThumbnail(&stream)?;
         }
         let duration = metadata.duration.unwrap_or_default();
         self.timeline_properties.SetStartTime(TimeSpan::default())?;

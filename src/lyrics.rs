@@ -47,6 +47,25 @@ fn parse_clock(s: &str) -> Option<f32> {
     Some(total)
 }
 
+/// Takes word times (`<00:12.30>`) and tags like `<i>` out of a line. A plain "<", as in "i <3 you", stays.
+fn without_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(a) = rest.find('<') {
+        out.push_str(&rest[..a]);
+        rest = &rest[a..];
+        let inside = rest.find('>').map(|b| &rest[1..b]);
+        match inside.filter(|t| (t.contains(':') && parse_clock(t).is_some()) || t.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic())) {
+            Some(tag) => rest = &rest[tag.len() + 2..],
+            None => {
+                out.push('<');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+
 pub fn parse_lrc(text: &str) -> Lyrics {
     let text = text.trim_start_matches('\u{feff}');
     let mut lines: Vec<Line> = Vec::new();
@@ -69,19 +88,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
         if meta {
             continue;
         }
-        let clean: String = {
-            let mut o = String::new();
-            let mut skip = false;
-            for c in rest.chars() {
-                match c {
-                    '<' => skip = true,
-                    '>' if skip => skip = false,
-                    _ if !skip => o.push(c),
-                    _ => {}
-                }
-            }
-            o
-        };
+        let clean = without_tags(rest);
         if times.is_empty() {
             lines.push(Line { text: clean, ..Default::default() });
         } else {
@@ -487,6 +494,14 @@ pub fn get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heart_is_not_a_tag() {
+        assert_eq!(without_tags("i <3 you > him"), "i <3 you > him");
+        assert_eq!(without_tags("<00:01.00>one <00:02.50>two <3"), "one two <3");
+        assert_eq!(without_tags("<i>é</i> <"), "é <");
+        assert_eq!(parse_lrc("[00:01.00]we <3 lyrics").lines[0].text, "we <3 lyrics");
+    }
 
     #[test]
     fn extracts_ttml_from_json_or_xml() {
