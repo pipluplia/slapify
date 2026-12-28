@@ -55,6 +55,7 @@ impl App {
             self.settings_lyrics_discord(ui);
             self.settings_lastfm(ui);
             self.settings_server(ui);
+            self.settings_updates(ui);
             self.settings_help(ui);
         });
     }
@@ -115,6 +116,7 @@ impl App {
             if let Some(i) = remove {
                 self.settings.music_dirs.remove(i);
                 self.settings_dirty = true;
+                self.rescan();
             }
             ui.horizontal(|ui| {
                 if ui.button("add folder...").clicked() {
@@ -389,6 +391,9 @@ impl App {
                 }
             });
             ui.label(RichText::new(super::count(self.remote.len(), "remote song")).small().color(muted));
+            if let Some((done, all)) = crate::remote::cover_progress() {
+                ui.label(RichText::new(format!("downloading album covers: {done} of {all}")).small().color(muted));
+            }
             let mut get = None;
             if !self.remote_lists.is_empty() {
                 ui.add_space(4.0);
@@ -656,6 +661,146 @@ impl App {
             if ui.button(RichText::new("customize").strong()).clicked() {
                 self.edit_mode = true;
                 self.view = crate::app::View::Songs;
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    fn settings_updates(&mut self, ui: &mut egui::Ui) {
+        use crate::update::{self, newer, ORIGINAL, VERSION};
+        let muted = c(self.ui.muted);
+        let small = |t: String| RichText::new(t).small().color(muted);
+        self.section("updates").show(ui, |ui| {
+            let repo = self.update_repo();
+            let original = |r: &str| r.eq_ignore_ascii_case(ORIGINAL);
+            ui.label(format!("you have version {VERSION}"));
+            let mut pick = None;
+            ui.horizontal(|ui| {
+                ui.label("get updates from");
+                let shown = if original(&repo) { format!("{repo} (original)") } else { repo.clone() };
+                egui::ComboBox::from_id_salt("update_repo").selected_text(shown).width(280.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(original(&repo), format!("{ORIGINAL} (original)")).clicked() {
+                        pick = Some(ORIGINAL.to_string());
+                    }
+                    if self.update.forks.is_none() {
+                        self.load_forks();
+                    }
+                    match &self.update.forks {
+                        None => {
+                            ui.label(small("looking for forks...".into()));
+                        }
+                        Some(Err(e)) => {
+                            ui.label(small(format!("could not list the forks: {e}")));
+                        }
+                        Some(Ok(list)) => {
+                            ui.label(small(if list.is_empty() { "nobody made a fork yet".into() } else { super::count(list.len(), "fork") }));
+                            for f in list {
+                                let info = if f.stars > 0 { format!("changed {}, {}", f.changed, super::count(f.stars as usize, "star")) } else { format!("changed {}", f.changed) };
+                                if ui.selectable_label(f.repo == repo, &f.repo).on_hover_text(info).clicked() {
+                                    pick = Some(f.repo.clone());
+                                }
+                            }
+                        }
+                    }
+                    if ui.selectable_label(false, "another repository...").clicked() {
+                        self.update.typing = Some(repo.clone());
+                    }
+                });
+                if matches!(self.update.forks, Some(Err(_))) && ui.button("look again").clicked() {
+                    self.update.forks = None;
+                    self.load_forks();
+                }
+            });
+            if let Some(typed) = &mut self.update.typing {
+                let mut done = false;
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(typed).hint_text("owner/name or a github address").desired_width(280.0));
+                    let good = update::clean_repo(typed);
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.add_enabled(good.is_some(), egui::Button::new("use it")).clicked() || enter) && good.is_some() {
+                        pick = good;
+                    }
+                    done = ui.button("cancel").clicked();
+                });
+                if done {
+                    self.update.typing = None;
+                }
+            }
+            if let Some(r) = pick {
+                self.update.typing = None;
+                self.set_update_repo(r);
+            }
+            let repo = self.update_repo();
+            if !original(&repo) {
+                ui.label(small("a fork is a version somebody else changed. it can do everything this app can, so only pick one you trust.".into()));
+            }
+            if ui.checkbox(&mut self.settings.update_check, "look for updates when the app starts").changed() {
+                self.settings_dirty = true;
+            }
+
+            if let Some(v) = self.update.installed.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{v} is installed"));
+                    if ui.button(RichText::new("restart now").strong()).clicked() {
+                        self.restart();
+                    }
+                });
+                return;
+            }
+            let found = self.update.found.clone();
+            if let Some(so_far) = self.update.download.clone() {
+                let size = found.and_then(|r| r.ok()).and_then(|r| r.asset).map(|a| a.size).unwrap_or(1).max(1);
+                let part = so_far.load(std::sync::atomic::Ordering::Relaxed) as f32 / size as f32;
+                ui.add(egui::ProgressBar::new(part).desired_width(280.0).text(format!("{:.0}%", part * 100.0)));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            let mut install = false;
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.update.checking, egui::Button::new("check for updates")).clicked() {
+                    self.check_update(false);
+                }
+                if self.update.checking {
+                    ui.label(small("asking github...".into()));
+                }
+            });
+            match &found {
+                None => {}
+                Some(Err(e)) => {
+                    ui.label(e);
+                }
+                Some(Ok(r)) => {
+                    let better = newer(&r.version, VERSION);
+                    ui.label(if better {
+                        RichText::new(format!("{} is out", r.version)).strong()
+                    } else if newer(VERSION, &r.version) {
+                        RichText::new(format!("the newest one there is {}, older than yours", r.version))
+                    } else {
+                        RichText::new(format!("{} is the newest one there: you are up to date", r.version))
+                    });
+                    if !r.notes.is_empty() {
+                        egui::CollapsingHeader::new("what is new").id_salt("update_notes").show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| ui.label(small(r.notes.clone())));
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if r.asset.is_some() {
+                            let label = if better { RichText::new(format!("install {}", r.version)).strong() } else { RichText::new(format!("install {} anyway", r.version)) };
+                            install = ui.button(label).on_hover_text(format!("replaces this copy with the one from {}", r.repo)).clicked();
+                        } else {
+                            ui.label(small("it has no download for this kind of computer".into()));
+                        }
+                        if ui.button("open its page").clicked() {
+                            crate::sys::open_url(&r.page);
+                        }
+                    });
+                    if r.asset.is_some() && update::exe().is_some_and(|e| update::built_here(&e)) {
+                        ui.label(small("this copy was built from source. installing replaces it only until you build again; your code is not touched.".into()));
+                    }
+                }
+            }
+            if install {
+                self.install_update();
             }
         });
         ui.add_space(8.0);

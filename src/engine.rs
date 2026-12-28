@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Analyzer {
     alpha: f32,
@@ -210,8 +210,10 @@ fn ramp_toward(cur: f32, target: f32, ms: f32, rate: u32) -> f32 {
 /// Reads past the silent start of a file (30 seconds at most). Returns the first frame with sound,
 /// backwards so it can be popped, and how many frames were skipped.
 fn skip_silence(inner: &mut impl Iterator<Item = i16>, ch: u16, rate: u32) -> (Vec<i16>, u64) {
+    let mut frame: Vec<i16> = Vec::with_capacity(ch as usize);
     for skipped in 0..rate as u64 * 30 {
-        let frame: Vec<i16> = (0..ch).filter_map(|_| inner.next()).collect();
+        frame.clear();
+        frame.extend((0..ch).map_while(|_| inner.next()));
         if frame.len() < ch as usize || frame.iter().any(|s| s.unsigned_abs() > SILENT) {
             return (frame.into_iter().rev().collect(), skipped);
         }
@@ -228,7 +230,8 @@ impl Iterator for Voice {
                 self.sh.finished.store(true, Relaxed);
                 return None;
             }
-            let seek = self.sh.seek_ms.swap(-1, Relaxed);
+            // (a plain look first: taking the value out is slower, and this runs for every frame)
+            let seek = if self.sh.seek_ms.load(Relaxed) >= 0 { self.sh.seek_ms.swap(-1, Relaxed) } else { -1 };
             if seek >= 0 {
                 self.head.clear();
                 self.seek_gen += 1;
@@ -366,6 +369,8 @@ pub struct Engine {
     g: Arc<Global>,
     cur: Option<Slot>,
     next: Option<Slot>,
+    /// the last song that could not be got ready, so that it is not opened again and again
+    failed: Option<(String, Instant)>,
     pub volume: f32,
     pub exp: f32,
     pub fade_ms: u32,
@@ -413,6 +418,7 @@ impl Engine {
             g,
             cur: None,
             next: None,
+            failed: None,
             volume,
             exp,
             fade_ms: 200,
@@ -505,12 +511,18 @@ impl Engine {
             return;
         }
         let Some(cur) = self.cur.clone() else { return };
-        if let Some(n) = self.next.take() {
-            n.sh.kill.store(true, Relaxed);
+        self.clear_next();
+        // (a song that is still being downloaded can work a moment later)
+        if self.failed.as_ref().is_some_and(|(p, at)| p == path && at.elapsed() < Duration::from_secs(2)) {
+            return;
         }
-        if let Ok(slot) = self.make_voice(path, Some(cur.sh.clone()), false) {
-            slot.sh.ramp_ms.store(0, Relaxed);
-            self.next = Some(slot);
+        match self.make_voice(path, Some(cur.sh.clone()), false) {
+            Ok(slot) => {
+                slot.sh.ramp_ms.store(0, Relaxed);
+                self.next = Some(slot);
+                self.failed = None;
+            }
+            Err(_) => self.failed = Some((path.to_string(), Instant::now())),
         }
     }
 

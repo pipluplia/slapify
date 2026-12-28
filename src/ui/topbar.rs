@@ -78,9 +78,10 @@ impl App {
             let edit = ui.put(
                 r,
                 egui::TextEdit::singleline(&mut self.global_search)
-                    .hint_text("🔍 search all songs")
-                    .margin(egui::Margin::symmetric(10.0, 4.0)),
+                    .hint_text("search all songs")
+                    .margin(super::SEARCH_MARGIN),
             );
+            super::search_icon(ui, edit.rect, muted);
             if edit.changed() || edit.gained_focus() {
                 self.global_open = true;
             }
@@ -110,7 +111,7 @@ impl App {
         let words: Vec<&str> = q.split_whitespace().collect();
         let mut hits: Vec<usize> = (0..self.library.len()).filter(|&i| words.iter().all(|w| self.library[i].hay.contains(w))).collect();
         // titles that start with what was typed come first
-        hits.sort_by_key(|&i| !self.library[i].title.to_lowercase().starts_with(&q));
+        hits.sort_by_cached_key(|&i| !self.library[i].title.to_lowercase().starts_with(&q));
         hits.truncate(40);
         let mut chosen: Option<usize> = None;
         if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !hits.is_empty() {

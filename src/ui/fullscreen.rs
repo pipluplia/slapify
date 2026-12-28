@@ -2,6 +2,7 @@
 //! over a background that is the animated album cover, the blurred cover, your normal background or
 //! anything you pick. It has its own layout (`UiProfile::fs`) that is edited separately in edit mode,
 //! while icons, colours and fonts come from the current theme like everywhere else.
+use super::controls::{self, choice, color, group, hint, slide, toggle, Follow, Picked};
 use crate::app::{run, App, Region};
 use crate::config::FsLayout;
 use crate::dialog::Kind;
@@ -295,7 +296,7 @@ impl App {
         let (Some(tex), Some(sz)) = (self.fs_rt.video_tex.as_ref(), size) else { return false };
         let uv = super::skin::cover_uv(screen, sz[0] as f32, sz[1] as f32);
         ctx.layer_painter(LayerId::background()).image(tex.id(), screen, uv, Color32::WHITE);
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // (the reader asks for a new frame of the window whenever it has a new picture)
         true
     }
 
@@ -308,8 +309,7 @@ impl App {
         let key = format!("{}|{:.1}", self.cover_gen, blur);
         if self.fs_rt.cover_bg.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
             let Some(ci) = self.cover_image.as_ref() else { return false };
-            let bytes: Vec<u8> = ci.pixels.iter().flat_map(|p| p.to_array()).collect();
-            let Some(img) = image::RgbaImage::from_raw(ci.size[0] as u32, ci.size[1] as u32, bytes) else { return false };
+            let Some(img) = image::RgbaImage::from_raw(ci.size[0] as u32, ci.size[1] as u32, ci.as_raw().to_vec()) else { return false };
             // a small copy is blurred (cheap) and stretched over the window, which looks just as soft
             let k = (192.0 / img.width().max(img.height()).max(1) as f32).min(1.0);
             let (w, h) = (((img.width() as f32 * k) as u32).max(1), ((img.height() as f32 * k) as u32).max(1));
@@ -335,11 +335,7 @@ impl App {
         let Some(a) = self.anim_fx(path, Fx::plain(1280, 0.0)) else { return false };
         let tex = a.at(t).id();
         let uv = super::skin::cover_uv(screen, a.size[0] as f32, a.size[1] as f32);
-        let animated = a.animated();
         ctx.layer_painter(LayerId::background()).image(tex, screen, uv, Color32::WHITE);
-        if animated {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        }
         true
     }
 
@@ -681,170 +677,119 @@ impl App {
         }
     }
 
-    /// The edit-mode panel for everything in the fullscreen player.
-    pub(super) fn fs_inspector(&mut self, ui: &mut egui::Ui) {
-        let muted = c(self.ui.muted);
+    /// The pages of the editor for the fullscreen player.
+    pub(super) fn fs_page(&mut self, ui: &mut egui::Ui) {
         let status = self.fs_status();
-        let mut pick_bg = false;
-        let mut leave = false;
-        let mut recheck = false;
-        let mut reset = false;
-        match self.edit_target.clone() {
+        let d = FsLayout::default();
+        let (mut picked, mut recheck, mut reset) = (Picked::Nothing, false, false);
+        let open = &mut self.open_picker;
+        let fs = &mut self.ui.fs;
+        let place = |ui: &mut egui::Ui, off: &mut [f32; 2]| {
+            slide(ui, "move right", &mut off[0], -600.0..=600.0, 0.0);
+            slide(ui, "move down", &mut off[1], -600.0..=600.0, 0.0);
+        };
+        match self.edit_target {
             Region::FsBackground => {
-                let open = &mut self.open_picker;
-                let fs = &mut self.ui.fs;
-                ui.label(RichText::new("fullscreen background").strong());
-                for (k, l) in [
-                    ("auto", "automatic"),
-                    ("cover", "blurred album cover"),
-                    ("normal", "my normal background"),
-                    ("custom", "a picture, gif or video"),
-                    ("color", "one color"),
-                ] {
-                    ui.radio_value(&mut fs.bg_mode, k.to_string(), l);
-                }
-                let mode = fs.bg_mode.clone();
-                match mode.as_str() {
-                    "auto" => {
-                        ui.label(
-                            RichText::new("the animated album cover when there is one, else the blurred cover, and when the song has no cover your normal background.")
-                                .small()
-                                .color(muted),
-                        );
+                group(ui, "picture", |ui| {
+                    let modes = [("auto", "automatic"), ("cover", "blurred cover"), ("normal", "same as the main window"), ("custom", "own file"), ("color", "one color")].map(|(k, l)| (k.to_string(), l));
+                    choice(ui, "", &mut fs.bg_mode, &modes);
+                    match fs.bg_mode.as_str() {
+                        "auto" => hint(ui, "the animated album cover when there is one, else the blurred cover. songs without a cover get the background of the main window."),
+                        "custom" => picked = controls::file(ui, "image, gif or video", &fs.bg_path, "none"),
+                        "color" => color(ui, "fs_bg_color", "color", &mut fs.bg_color, open, Follow::None),
+                        _ => {}
                     }
-                    "normal" => {
-                        ui.label(RichText::new("the background from the main window (edit mode > background).").small().color(muted));
-                    }
-                    "custom" => {
-                        ui.label(RichText::new(if fs.bg_path.is_empty() { "nothing chosen yet" } else { &fs.bg_path }).small().color(muted));
-                        ui.horizontal(|ui| {
-                            if ui.button("choose image, gif or video...").clicked() {
-                                pick_bg = true;
-                            }
-                            if ui.button("remove").clicked() {
-                                fs.bg_path.clear();
-                            }
-                        });
-                    }
-                    "color" => color_pick(ui, "fs_bg_color", "color", &mut fs.bg_color, open),
-                    _ => {}
-                }
-                if matches!(mode.as_str(), "auto" | "cover") {
-                    ui.separator();
-                    ui.checkbox(&mut fs.use_animated, "animated cover");
-                    ui.label(RichText::new(&status).small().color(muted));
-                    if fs.use_animated {
-                        if ui.button("check again for this song").clicked() {
-                            recheck = true;
+                });
+                if matches!(fs.bg_mode.as_str(), "auto" | "cover") {
+                    group(ui, "album cover", |ui| {
+                        slide(ui, "blur", &mut fs.bg_blur, 0.0..=60.0, d.bg_blur);
+                        toggle(ui, "animated cover", &mut fs.use_animated);
+                        if fs.use_animated {
+                            slide(ui, "its blur", &mut fs.anim_blur, 0.0..=40.0, d.anim_blur);
+                            recheck = ui.button("check again for this song").clicked();
+                            hint(ui, &status);
+                            hint(ui, "animated covers need ffmpeg.");
                         }
-                        ui.add(egui::Slider::new(&mut fs.anim_blur, 0.0..=40.0).text("blur of the animated cover"));
-                    }
-                    ui.add(egui::Slider::new(&mut fs.bg_blur, 0.0..=60.0).text("blur of the still cover"));
+                    });
                 }
-                ui.add(egui::Slider::new(&mut fs.bg_dim, 0.0..=0.9).text("darken"));
-                ui.add(egui::Slider::new(&mut fs.bg_border, 0.0..=16.0).text("border width"));
-                ui.add(egui::Slider::new(&mut fs.bg_border_alpha, 0.0..=1.0).text("border opacity"));
-                ui.label(RichText::new("animated covers need ffmpeg.").small().color(muted));
+                group(ui, "effects", |ui| {
+                    slide(ui, "darken", &mut fs.bg_dim, 0.0..=0.9, d.bg_dim);
+                    slide(ui, "border width", &mut fs.bg_border, 0.0..=16.0, d.bg_border);
+                    slide(ui, "border opacity", &mut fs.bg_border_alpha, 0.0..=1.0, d.bg_border_alpha);
+                });
             }
-            Region::FsCover => {
-                let fs = &mut self.ui.fs;
-                ui.label(RichText::new("album cover").strong());
-                ui.checkbox(&mut fs.show_cover, "cover");
-                ui.add(egui::Slider::new(&mut fs.cover_size, 120.0..=900.0).text("size"));
-                ui.add(egui::Slider::new(&mut fs.cover_round, 0.0..=450.0).text("rounding"));
-                ui.checkbox(&mut fs.cover_shadow, "shadow");
-                ui.add(egui::Slider::new(&mut fs.off_cover[0], -600.0..=600.0).text("move right (px)"));
-                ui.add(egui::Slider::new(&mut fs.off_cover[1], -600.0..=600.0).text("move down (px)"));
-            }
+            Region::FsCover => group(ui, "", |ui| {
+                toggle(ui, "show", &mut fs.show_cover);
+                slide(ui, "size", &mut fs.cover_size, 120.0..=900.0, d.cover_size);
+                slide(ui, "rounded corners", &mut fs.cover_round, 0.0..=450.0, d.cover_round);
+                toggle(ui, "shadow", &mut fs.cover_shadow);
+                place(ui, &mut fs.off_cover);
+            }),
             Region::FsText => {
-                let fs = &mut self.ui.fs;
-                ui.label(RichText::new("song name, artist and album").strong());
-                ui.checkbox(&mut fs.show_title, "song name");
-                ui.checkbox(&mut fs.show_artist, "artist");
-                ui.checkbox(&mut fs.show_album, "album");
-                ui.add(egui::Slider::new(&mut fs.title_size, 12.0..=90.0).text("song name size"));
-                ui.add(egui::Slider::new(&mut fs.artist_size, 10.0..=60.0).text("artist size"));
-                ui.add(egui::Slider::new(&mut fs.off_text[0], -600.0..=600.0).text("move right (px)"));
-                ui.add(egui::Slider::new(&mut fs.off_text[1], -600.0..=600.0).text("move down (px)"));
-                ui.label(RichText::new("the font and text effects (shadow, outline) are the ones from global style.").small().color(muted));
+                group(ui, "", |ui| {
+                    toggle(ui, "song name", &mut fs.show_title);
+                    toggle(ui, "artist", &mut fs.show_artist);
+                    toggle(ui, "album", &mut fs.show_album);
+                });
+                group(ui, "size and place", |ui| {
+                    slide(ui, "song name", &mut fs.title_size, 12.0..=90.0, d.title_size);
+                    slide(ui, "artist", &mut fs.artist_size, 10.0..=60.0, d.artist_size);
+                    place(ui, &mut fs.off_text);
+                    hint(ui, "the font, its shadow and its outline are the ones of the main window.");
+                });
             }
-            Region::FsLyrics => {
-                let fs = &mut self.ui.fs;
-                ui.label(RichText::new("lyrics").strong());
-                ui.checkbox(&mut fs.show_lyrics, "lyrics");
-                ui.add(egui::Slider::new(&mut fs.lyrics_size, 14.0..=80.0).text("size"));
-                ui.add(egui::Slider::new(&mut fs.off_lyrics[0], -600.0..=600.0).text("move right (px)"));
-                ui.add(egui::Slider::new(&mut fs.off_lyrics[1], -600.0..=600.0).text("move down (px)"));
-                ui.label(RichText::new("lyrics come from the same places as the lyrics panel. a song without lyrics shows the cover in the middle.").small().color(muted));
-            }
-            Region::FsBar => {
-                let fs = &mut self.ui.fs;
-                ui.label(RichText::new("player bar").strong());
-                ui.checkbox(&mut fs.show_bar, "player bar");
-                ui.add(egui::Slider::new(&mut fs.bar_height, 64.0..=160.0).text("height"));
-                ui.add(egui::Slider::new(&mut fs.bar_opacity, 0.0..=1.0).text("opacity"));
-                ui.label(
-                    RichText::new("the buttons use the icons of your theme: click one in the bar to change it (it changes everywhere). the bar color is the one from global style.")
-                        .small()
-                        .color(muted),
-                );
-            }
+            Region::FsLyrics => group(ui, "", |ui| {
+                toggle(ui, "show", &mut fs.show_lyrics);
+                slide(ui, "size", &mut fs.lyrics_size, 14.0..=80.0, d.lyrics_size);
+                place(ui, &mut fs.off_lyrics);
+                hint(ui, "a song without lyrics shows its cover in the middle.");
+            }),
+            Region::FsBar => group(ui, "", |ui| {
+                toggle(ui, "show", &mut fs.show_bar);
+                slide(ui, "height", &mut fs.bar_height, 64.0..=160.0, d.bar_height);
+                slide(ui, "opacity", &mut fs.bar_opacity, 0.0..=1.0, d.bar_opacity);
+                hint(ui, "the icons and the color are the ones of the main window.");
+            }),
             _ => {
-                let fs = &mut self.ui.fs;
-                ui.label(RichText::new("fullscreen player").strong());
-                ui.label(
-                    RichText::new("this layout is separate from the main window. click the cover, the song name, the lyrics, the player bar or the background to change them. icons, colors and fonts come from your theme.")
-                        .small()
-                        .color(muted),
-                );
-                ui.separator();
-                ui.label("layout");
-                for (k, l) in [("side", "cover on the left, lyrics on the right"), ("center", "cover on top, lyrics below"), ("lyrics", "big lyrics, small cover")] {
-                    ui.radio_value(&mut fs.layout, k.to_string(), l);
-                }
-                ui.separator();
-                ui.checkbox(&mut fs.show_cover, "album cover");
-                ui.checkbox(&mut fs.show_title, "song name");
-                ui.checkbox(&mut fs.show_artist, "artist");
-                ui.checkbox(&mut fs.show_album, "album");
-                ui.checkbox(&mut fs.show_lyrics, "lyrics");
-                ui.checkbox(&mut fs.show_bar, "player bar");
-                ui.separator();
-                ui.checkbox(&mut fs.window_fullscreen, "also make the window itself fullscreen");
-                ui.add(egui::Slider::new(&mut fs.margin, 0.0..=160.0).text("margin"));
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("reset this layout").clicked() {
-                        reset = true;
+                group(ui, "arrangement", |ui| {
+                    let layouts = [("side", "lyrics beside the cover"), ("center", "lyrics below the cover"), ("lyrics", "big lyrics, small cover")].map(|(k, l)| (k.to_string(), l));
+                    choice(ui, "", &mut fs.layout, &layouts);
+                    slide(ui, "margin", &mut fs.margin, 0.0..=160.0, d.margin);
+                });
+                group(ui, "show", |ui| {
+                    for (label, on) in [
+                        ("album cover", &mut fs.show_cover),
+                        ("song name", &mut fs.show_title),
+                        ("artist", &mut fs.show_artist),
+                        ("album", &mut fs.show_album),
+                        ("lyrics", &mut fs.show_lyrics),
+                        ("player bar", &mut fs.show_bar),
+                    ] {
+                        toggle(ui, label, on);
                     }
-                    if ui.button("leave fullscreen").clicked() {
-                        leave = true;
-                    }
+                });
+                group(ui, "", |ui| {
+                    toggle(ui, "fill the whole monitor", &mut fs.window_fullscreen);
+                    reset = ui.button("reset this layout").clicked();
+                    hint(ui, "this layout is separate from the main window. icons, colors and fonts are shared.");
                 });
             }
         }
-        if pick_bg {
-            self.pick_then(Kind::Media, |a, p| {
+        match picked {
+            Picked::Choose => self.pick_then(Kind::Media, |a, p| {
                 a.ui.fs.bg_path = p;
                 a.theme_dirty = true;
-            });
+            }),
+            Picked::Clear => self.ui.fs.bg_path.clear(),
+            Picked::Nothing => {}
         }
         if reset {
             // the added elements are not part of the layout being reset
             let stickers = std::mem::take(&mut self.ui.fs.stickers);
-            self.ui.fs = FsLayout::default();
-            self.ui.fs.stickers = stickers;
+            self.ui.fs = FsLayout { stickers, ..d };
         }
         if recheck {
             self.fs_recheck();
         }
-        if leave {
-            self.set_fs(false);
-        }
     }
-}
-
-/// A colour swatch that opens the colour picker (no "from cover" option).
-fn color_pick(ui: &mut egui::Ui, id: &str, label: &str, col: &mut [u8; 3], open: &mut Option<String>) {
-    super::edit::color_row(ui, id, label, col, open, super::edit::Follow::None);
 }

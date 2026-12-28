@@ -14,13 +14,15 @@ data class Lyrics(val lines: List<Line>, val synced: Boolean) {
 
     companion object {
         private val stamp = Regex("""\[(\d+):(\d+(?:\.\d+)?)\]""")
+        // word times and simple tags; a plain "<", as in "i <3 you", stays
+        private val tags = Regex("""\[[^\]]*\]|<\d+:[\d.:]+>|</?[a-zA-Z][^>]*>""")
 
         fun parse(text: String): Lyrics {
             val timed = mutableListOf<Line>()
             val plain = mutableListOf<Line>()
             for (raw in text.lines()) {
                 val times = stamp.findAll(raw).toList()
-                val words = raw.replace(Regex("""\[[^\]]*\]|<[^>]*>"""), "").trim()
+                val words = raw.replace(tags, "").trim()
                 if (times.isEmpty()) {
                     if (!raw.trim().startsWith("[")) plain.add(Line(0, words))
                 } else {

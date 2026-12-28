@@ -140,7 +140,7 @@ impl App {
         };
         let avg = (sx + sy) * 0.5;
 
-        let target = self.audio.bands.clone();
+        let target = &self.audio.bands;
         let sm = self.wsmooth.entry(s.id).or_insert_with(|| vec![0.0; target.len()]);
         let rel = 0.6 - 0.52 * s.smooth.clamp(0.0, 1.0);
         for (i, v) in sm.iter_mut().enumerate() {
@@ -151,7 +151,7 @@ impl App {
                 *v += (tg - *v) * rel;
             }
         }
-        let bands = sm.clone();
+        let bands: &[f32] = sm;
         let mut bbox = vec![tf.p(left, top), tf.p(right, top), tf.p(right, bottom), tf.p(left, bottom)];
 
         match s.kind.as_str() {
@@ -160,7 +160,7 @@ impl App {
                 let slot = w / n as f32;
                 let bw = slot * (1.0 - s.gap.clamp(0.0, 0.9));
                 for i in 0..n {
-                    let v = band_at(&bands, i, n).min(1.0);
+                    let v = band_at(bands, i, n).min(1.0);
                     let bh = (v * h * if s.mirror { 0.5 } else { 1.0 }).max(2.0);
                     let x0 = left + i as f32 * slot + (slot - bw) / 2.0;
                     let x1 = x0 + bw;
@@ -176,7 +176,7 @@ impl App {
                 }
             }
             "wave" => {
-                let wave = self.audio.wave.clone();
+                let wave = &self.audio.wave;
                 let n = wave.len();
                 let sw = (s.thickness * avg).max(1.0);
                 for i in 0..n - 1 {
@@ -198,7 +198,7 @@ impl App {
                 let mut mesh = Mesh::default();
                 let mut prev: Option<(Pos2, Pos2, Color32)> = None;
                 for i in 0..=n {
-                    let v = band_at(&bands, i, n + 1).min(1.0);
+                    let v = band_at(bands, i, n + 1).min(1.0);
                     let x = left + w * i as f32 / n as f32;
                     let top_p = tf.p(x, bottom - v * h);
                     let bot_p = tf.p(x, bottom);
@@ -219,7 +219,7 @@ impl App {
                 let bw = (std::f32::consts::TAU * r0 / n as f32 * (1.0 - s.gap.clamp(0.0, 0.9)) * avg).max(1.0);
                 for i in 0..n {
                     let a = a0 + i as f32 / n as f32 * std::f32::consts::TAU;
-                    let v = band_at(&bands, i, n).min(1.0);
+                    let v = band_at(bands, i, n).min(1.0);
                     let len = (v * maxlen).max(2.0);
                     let d = vec2(a.cos(), a.sin());
                     painter.line_segment(
@@ -243,7 +243,7 @@ impl App {
                 let rows = 8usize;
                 let radius = (w / cols as f32).min(h / rows as f32) * 0.38;
                 for i in 0..cols {
-                    let v = band_at(&bands, i, cols).min(1.0);
+                    let v = band_at(bands, i, cols).min(1.0);
                     for r in 0..rows {
                         let lit = (r as f32 + 0.5) / rows as f32 <= v;
                         let col = color_at(r as f32 / rows as f32);

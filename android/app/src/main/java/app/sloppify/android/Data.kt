@@ -77,7 +77,9 @@ object Library {
     var lockLyrics by mutableStateOf(true)
     var status by mutableStateOf("")
 
-    val all get() = local + remote
+    /** worked out again only when one of the lists changes */
+    val all by derivedStateOf { local + remote }
+    private val byId by derivedStateOf { (remote + local).associateBy { it.id } }
 
     private val prefs get() = app.getSharedPreferences("sloppify", Context.MODE_PRIVATE)
     private val covers = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
@@ -115,7 +117,7 @@ object Library {
         prefs.edit().putString("server", server).putString("password", password).putBoolean("lockLyrics", lockLyrics).apply()
     }
 
-    fun track(id: String) = local.firstOrNull { it.id == id } ?: remote.firstOrNull { it.id == id }
+    fun track(id: String) = byId[id]
 
     suspend fun scan() {
         val found = withContext(Dispatchers.IO) {
@@ -178,20 +180,33 @@ object Library {
         status = "disconnected"
     }
 
-    suspend fun cover(t: Track): Bitmap? {
-        covers.get(t.id)?.let { return it }
+    /** the picture when it is in memory already */
+    fun coverNow(t: Track, side: Int): Bitmap? = covers.get("${t.id}|$side")
+
+    /** scaled down while it is read, so a big picture never takes its full size in memory */
+    private fun decode(bytes: ByteArray, side: Int): Bitmap? {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+        var sample = 1
+        while (minOf(o.outWidth, o.outHeight) / (sample * 2) >= side) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    /** `side` is how large it has to be, in pixels: lists only need small ones, and many of them */
+    suspend fun cover(t: Track, side: Int): Bitmap? {
+        coverNow(t, side)?.let { return it }
         val at = base
         val pw = password
         val bitmap = withContext(Dispatchers.IO) {
             runCatching {
                 if (t.remote) {
-                    Net.get("$at/api/cover/${t.id.removePrefix("server:")}", pw)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                    Net.get("$at/api/cover/${t.id.removePrefix("server:")}", pw)?.let { decode(it, side) }
                 } else {
-                    app.contentResolver.loadThumbnail(Uri.parse(t.uri), Size(640, 640), null)
+                    app.contentResolver.loadThumbnail(Uri.parse(t.uri), Size(side, side), null)
                 }
             }.getOrNull()
         }
-        if (bitmap != null) covers.put(t.id, bitmap)
+        if (bitmap != null) covers.put("${t.id}|$side", bitmap)
         return bitmap
     }
 

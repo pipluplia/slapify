@@ -325,7 +325,7 @@ impl App {
             let hits: Vec<(String, String)> = self
                 .library
                 .iter()
-                .filter(|t| format!("{} {}", t.title, t.artist).to_lowercase().contains(&q))
+                .filter(|t| t.hay.contains(&q))
                 .take(6)
                 .map(|t| (format!("{} - {}", t.artist, t.title), t.path.clone()))
                 .collect();

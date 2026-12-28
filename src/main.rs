@@ -24,6 +24,7 @@ mod sys;
 mod theme;
 mod ytmeta;
 mod ui;
+mod update;
 mod zcfg;
 mod zico;
 
@@ -51,6 +52,7 @@ fn report_failure(what: &str) {
 
 fn main() -> eframe::Result<()> {
     sys::tune_memory();
+    update::clean_up();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
@@ -91,10 +93,12 @@ fn main() -> eframe::Result<()> {
                 }
             }
             let bg = app.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                let mut a = bg.lock().unwrap_or_else(|e| e.into_inner());
-                a.background_tick();
+            std::thread::spawn(move || {
+                let mut pause = std::time::Duration::from_millis(20);
+                loop {
+                    std::thread::sleep(pause);
+                    pause = bg.lock().unwrap_or_else(|e| e.into_inner()).background_tick();
+                }
             });
             Ok(Box::new(app::Shell(app)))
         }),

@@ -1,7 +1,6 @@
 //! The font selector: every font is listed with its name written in that font.
 use crate::app::App;
 use crate::dialog::Kind;
-use crate::theme::c;
 use ab_glyph::{Font, FontRef, ScaleFont};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, TextureHandle};
 
@@ -64,8 +63,9 @@ fn sample(ctx: &egui::Context, path: &str, name: &str, budget: &mut u32) -> Opti
 
 impl App {
     pub(super) fn font_picker(&mut self, ui: &mut egui::Ui) {
-        let (text, muted, accent, surface) = (c(self.ui.text), c(self.ui.muted), c(self.ui.accent), c(self.ui.surface));
-        let rounding = self.ui.rounding.min(10.0);
+        let (text, muted, accent) = (super::controls::TEXT, super::controls::MUTED, ui.visuals().selection.bg_fill);
+        let surface = ui.visuals().widgets.inactive.bg_fill;
+        let rounding = 7.0;
         let current = match self.ui.font_path.as_str() {
             "" => "system default".to_string(),
             "@builtin" => "built in".to_string(),

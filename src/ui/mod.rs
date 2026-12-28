@@ -1,10 +1,14 @@
 mod bar;
 mod dock;
+mod controls;
 mod edit;
+pub mod editor;
 mod fontpick;
 mod fullscreen;
 mod glow;
 mod icons;
+mod iconpaths;
+mod iconshape;
 mod lyricmaker;
 mod main_view;
 mod matchwin;
@@ -24,7 +28,7 @@ use crate::app::{art_request, App, ArtJob, ArtSrc, DragRows, QDrag, Region, Act}
 use crate::library::Track;
 use crate::theme::c;
 use eframe::egui::{self, Color32, Vec2};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 
 pub use fullscreen::FsRuntime;
@@ -34,7 +38,7 @@ pub use icons::{set_icon_pack, ICON_NAMES, ICON_PACKS};
 
 pub fn thumb(
     ui: &mut egui::Ui,
-    art: &HashMap<String, egui::TextureHandle>,
+    art: &crate::gfx::ArtCache,
     pending: &mut HashSet<String>,
     tx: &Sender<ArtJob>,
     t: &Track,
@@ -140,6 +144,8 @@ impl App {
         self.draw_toast(ctx);
         if self.edit_mode {
             self.draw_edit(ctx);
+        } else {
+            self.editor.finish();
         }
         self.apply_text_fx(ctx);
     }
@@ -212,7 +218,7 @@ impl App {
     /// The covers of the songs being dragged, next to the pointer. Several are fanned out like cards.
     fn draw_drag_ghost(&mut self, ctx: &egui::Context) {
         const SHOWN: usize = 5;
-        let (tracks, total): (Vec<Track>, usize) = if let Some(p) = egui::DragAndDrop::payload::<DragRows>(ctx) {
+        let (tracks, total): (Vec<crate::library::Song>, usize) = if let Some(p) = egui::DragAndDrop::payload::<DragRows>(ctx) {
             (p.0.iter().filter_map(|&i| self.library.get(i)).take(SHOWN).cloned().collect(), p.0.len())
         } else if let Some(d) = egui::DragAndDrop::payload::<QDrag>(ctx) {
             let tracks = if d.user {
@@ -419,6 +425,8 @@ impl App {
         let d = w * 0.7;
         let ring = [(w, 0.0), (-w, 0.0), (0.0, w), (0.0, -w), (d, d), (-d, d), (d, -d), (-d, -d)];
         let mut ids: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+        // the editor stays plain, so it can be read whatever is tried out
+        ids.retain(|id| *id != Self::editor_layer());
         ids.push(egui::LayerId::background());
         let fading: Option<(egui::Rect, f32)> = ctx.data(|d| d.get_temp(egui::Id::new(EDGE_FADE)));
         ctx.graphics_mut(|g| {
@@ -461,6 +469,13 @@ impl App {
     }
 }
 
+
+/// Leaves room for the magnifying glass in a search field.
+const SEARCH_MARGIN: egui::Margin = egui::Margin { left: 30.0, right: 10.0, top: 4.0, bottom: 4.0 };
+
+fn search_icon(ui: &egui::Ui, field: egui::Rect, color: Color32) {
+    icons::paint_plain(ui.painter(), "search", egui::pos2(field.left() - 15.0, field.center().y), 6.5, color);
+}
 
 /// Set by a list whose text fades out towards its top and bottom: (its area, height of the fading band).
 /// The text outline and shadow follow that fade.

@@ -3,11 +3,16 @@ use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 const EXTS: [&str; 6] = ["mp3", "flac", "ogg", "wav", "m4a", "aac"];
 
-#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+/// A song as the library, the queue, the server and the background threads hold it: one copy, shared.
+pub type Song = Arc<Track>;
+
+#[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
 pub struct Track {
     pub path: String,
     pub title: String,
@@ -35,11 +40,9 @@ pub fn fix_artist(s: &str, enabled: bool, keep: &[String]) -> String {
     }
     let mut tmp = s.to_string();
     for k in keep.iter().filter(|k| k.contains('/')) {
-        let ph = k.replace('/', "\u{1}");
         for v in [k.clone(), k.to_lowercase(), k.to_uppercase()] {
             tmp = tmp.replace(&v, &v.replace('/', "\u{1}"));
         }
-        let _ = ph;
     }
     let joined = tmp
         .split('/')
@@ -61,6 +64,12 @@ impl Track {
         self.artist = fix_artist(&self.artist_raw, enabled, keep);
         self.album_artist = fix_artist(&self.album_artist_raw, enabled, keep);
         self.finalize();
+    }
+
+    /// whether `apply_fix` would change nothing
+    fn is_fixed(&self, enabled: bool, keep: &[String]) -> bool {
+        let same = |raw: &str, shown: &str| if raw.is_empty() { shown.is_empty() } else { fix_artist(raw, enabled, keep) == shown };
+        !self.hay.is_empty() && same(&self.artist_raw, &self.artist) && same(&self.album_artist_raw, &self.album_artist)
     }
 
     pub fn first_artist(&self) -> String {
@@ -100,16 +109,44 @@ impl Track {
     }
 }
 
-fn mtime(path: &std::path::Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
+/// Brings songs in line with the artist settings. Only songs that really change are copied.
+pub fn fix_all(tracks: &mut [Song], enabled: bool, keep: &[String]) {
+    for t in tracks.iter_mut().filter(|t| !t.is_fixed(enabled, keep)) {
+        Arc::make_mut(t).apply_fix(enabled, keep);
+    }
+}
+
+/// The number a text starts with: "3/12" is track 3, "2004-05-01" is the year 2004. 0 when there is none.
+pub fn leading_number(s: &str) -> u32 {
+    let s = s.trim_start();
+    s[..s.bytes().take_while(u8::is_ascii_digit).count()].parse().unwrap_or(0)
+}
+
+fn seconds(m: std::io::Result<std::fs::Metadata>) -> u64 {
+    m.and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn read_track(path: &std::path::Path, mt: u64) -> Option<Track> {
+fn mtime(path: &Path) -> u64 {
+    seconds(std::fs::metadata(path))
+}
+
+fn is_song(path: &Path) -> bool {
+    path.extension().map(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x))).unwrap_or(false)
+}
+
+/// Reads the tags without the pictures in them, which can be many megabytes per file.
+fn read_tags(path: &Path) -> Option<lofty::file::TaggedFile> {
+    let no_pictures = lofty::config::ParseOptions::new().read_cover_art(false);
+    let by_name = Probe::open(path).ok()?.options(no_pictures).read().ok();
+    // a file with the wrong extension is recognised by its content
+    by_name.or_else(|| Probe::open(path).ok()?.options(no_pictures).guess_file_type().ok()?.read().ok())
+}
+
+fn read_track(path: &Path, mt: u64) -> Track {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -122,7 +159,7 @@ fn read_track(path: &std::path::Path, mt: u64) -> Option<Track> {
         mtime: mt,
         ..Default::default()
     };
-    if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+    if let Some(tagged) = read_tags(path) {
         t.duration = tagged.properties().duration().as_secs() as u32;
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             if let Some(v) = tag.title() {
@@ -148,64 +185,82 @@ fn read_track(path: &std::path::Path, mt: u64) -> Option<Track> {
     t.artist_raw = t.artist.clone();
     t.album_artist_raw = t.album_artist.clone();
     t.finalize();
-    Some(t)
+    t
 }
 
 pub fn read_one(path: &str) -> Option<Track> {
-    let p = std::path::Path::new(path);
-    let ok = p
-        .extension()
-        .map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
-        .unwrap_or(false);
-    if !ok || !p.is_file() {
-        return None;
-    }
-    read_track(p, mtime(p))
+    let p = Path::new(path);
+    (is_song(p) && p.is_file()).then(|| read_track(p, mtime(p)))
+}
+
+/// Reads the tags of many files, a few at a time: most of it is waiting for the disk.
+fn read_many(files: &[(PathBuf, u64)], mut done: impl FnMut(Track)) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 6).min(files.len());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let (tx, next) = (tx.clone(), &next);
+            s.spawn(move || {
+                while let Some((path, mt)) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    // one damaged file must not end the whole scan
+                    let read = std::panic::catch_unwind(|| read_track(path, *mt));
+                    if let Ok(t) = read {
+                        let _ = tx.send(t);
+                    }
+                }
+            });
+        }
+        drop(tx);
+        rx.into_iter().for_each(&mut done);
+    });
 }
 
 pub fn scan(
     dirs: &[String],
     extra: &[String],
-    cache: &HashMap<String, Track>,
+    cache: &HashMap<String, Song>,
     mut progress: impl FnMut(usize),
-) -> Vec<Track> {
-    let mut out = Vec::new();
-    for d in dirs {
-        for entry in WalkDir::new(d).follow_links(true).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let ok = entry
-                .path()
-                .extension()
-                .map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
-                .unwrap_or(false);
-            if !ok {
-                continue;
-            }
-            let mt = mtime(entry.path());
-            let key = entry.path().to_string_lossy().to_string();
-            let track = match cache.get(&key) {
-                Some(c) if c.mtime == mt => {
-                    let mut c = c.clone();
-                    c.finalize();
-                    Some(c)
-                }
-                _ => read_track(entry.path(), mt),
-            };
-            if let Some(t) = track {
-                out.push(t);
-                if out.len() % 50 == 0 {
+) -> Vec<Song> {
+    let mut out: Vec<Song> = Vec::new();
+    let mut unread: Vec<(PathBuf, u64)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // songs that did not change since the last scan are taken over as they are
+    let mut add = |path: &Path, mt: u64| {
+        let key = path.to_string_lossy();
+        // (a folder inside another music folder is walked twice)
+        if !seen.insert(key.to_string()) {
+            return;
+        }
+        match cache.get(key.as_ref()) {
+            Some(c) if c.mtime == mt => {
+                out.push(c.clone());
+                if out.len() % 500 == 0 {
                     progress(out.len());
                 }
             }
+            _ => unread.push((path.to_path_buf(), mt)),
+        }
+    };
+    for d in dirs {
+        for entry in WalkDir::new(d).follow_links(true).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_type().is_file() && is_song(entry.path()) {
+                // (Windows already sent this along with the folder's contents)
+                add(entry.path(), seconds(entry.metadata().map_err(Into::into)));
+            }
         }
     }
-    for f in extra {
-        if let Some(t) = cache.get(f).cloned().or_else(|| read_one(f)) {
-            out.push(t);
+    for f in extra.iter().map(Path::new) {
+        if is_song(f) && f.is_file() {
+            add(f, mtime(f));
         }
     }
+    read_many(&unread, |t| {
+        out.push(Arc::new(t));
+        if out.len() % 50 == 0 {
+            progress(out.len());
+        }
+    });
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out.dedup_by(|a, b| a.path == b.path);
     out
@@ -214,13 +269,15 @@ pub fn scan(
 pub fn square_rgba(img: image::DynamicImage, max: u32) -> ([usize; 2], Vec<u8>) {
     let (w, h) = (img.width(), img.height());
     let side = w.min(h).max(1);
-    let img = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    let img = if w == h { img } else { img.crop_imm((w - side) / 2, (h - side) / 2, side, side) };
+    // most of the way down with the quick method: big covers are many times larger than what is shown
+    let img = if side > max * 3 { img.thumbnail_exact(max * 2, max * 2) } else { img };
     let img = if side > max {
         img.resize_exact(max, max, image::imageops::FilterType::Triangle)
     } else {
         img
     };
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     ([rgba.width() as usize, rgba.height() as usize], rgba.into_raw())
 }
 
@@ -241,15 +298,10 @@ pub fn load_cover(path: &str, max: u32) -> Option<([usize; 2], Vec<u8>)> {
     let relaxed = lofty::config::ParseOptions::new().parsing_mode(lofty::config::ParsingMode::Relaxed);
     let tagged = Probe::open(path).ok().and_then(|p| p.options(relaxed).guess_file_type().ok()).and_then(|p| p.read().ok());
     if let Some(tagged) = tagged {
-        let mut pics: Vec<(bool, Vec<u8>)> = Vec::new();
-        for tag in tagged.tags() {
-            for p in tag.pictures() {
-                pics.push((p.pic_type() == PictureType::CoverFront, p.data().to_vec()));
-            }
-        }
-        pics.sort_by_key(|(front, _)| !*front);
-        for (_, data) in pics {
-            if let Some(r) = decode_square(&data, max) {
+        let mut pics: Vec<&lofty::picture::Picture> = tagged.tags().iter().flat_map(|t| t.pictures()).collect();
+        pics.sort_by_key(|p| p.pic_type() != PictureType::CoverFront);
+        for p in pics {
+            if let Some(r) = decode_square(p.data(), max) {
                 return Some(r);
             }
         }
@@ -286,7 +338,7 @@ pub fn load_cover(path: &str, max: u32) -> Option<([usize; 2], Vec<u8>)> {
 }
 
 pub fn embedded_lyrics(path: &str) -> Option<String> {
-    let tagged = Probe::open(path).and_then(|p| p.read()).ok()?;
+    let tagged = read_tags(Path::new(path))?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
     tag.get_string(&ItemKey::Lyrics).map(|s| s.to_string())
 }
