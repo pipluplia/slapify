@@ -1,5 +1,3 @@
-> At this time, Sloppify is still being worked on so the first official release is fully polished. You can download it now if you'd like but don't expect the perfect experience.
-
 # Sloppify
 
 A local/hosted music player for all three major operating systems, with automatic lyrics, Discord rich presence, a built-in metadata editor, a yt-dlp downloader, and a fully customizable interface (down to the name and icon of the app).
